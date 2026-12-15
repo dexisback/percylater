@@ -7,3 +7,34 @@ so basically only two things high level, on top of bigtable:
 
 three main packages will do most of the work : storage, oracle, and percolator 
 
+
+---
+
+internal/config:
+one configuration struct for tunable parameters
+for example:
+  - timestamp oracle settings
+  - lock wait/retry settings
+  - storage persistence path 
+  - background cleanup intervals
+
+
+internal/storage: for bigtable
+store: defines the storage interface and initialises the store 
+mvcc: handles multiple timestamped versions of cells and snapshots reads
+row: implements atomic operations on individual rows
+wal: writes durable mutations to a wal
+recovery: reconstructs storage state by replaying wal
+
+
+internal/percolator: actual percolator paper implementation:
+- client.go : initialises percolator and connects storage + oracle 
+- transaction.go: transaction lifecycle, start timestamp , state 
+- read.go: snapshot reads, visibility checks and handling 
+- prewrite.go: writes data and locks during the first phase of 2PC
+- commit : second phase of 2PC
+- cleanup: resolves abandoned locks by checking the primary 
+- recovery: handles transaction recovery and unfinished commits 
+
+
+---
