@@ -96,6 +96,18 @@ func (tx *Transaction) prewrite() error {
 					return fmt.Errorf("cell %s/%s is locked", write.RowKey, write.Column)
 				}
 
+				//reject a tx whose startTS alr has a rollback marker:
+				previous, exists := read(writeColumn(write.Column), tx.startTS)
+				if exists && previous.Timestamp == tx.startTS {
+					record, err := DecodeWriteRecord(previous.Value)
+					if err != nil {
+						return fmt.Errorf("decode rollback record: %w", err)
+					}
+					if record.Type == WriteRollback && record.StartTS == tx.startTS {
+						return fmt.Errorf("transaction starting at %d is rolled back", tx.startTS)
+					}
+				}
+
 				// A newer committed write means this transaction has a conflict.
 				latest, exists := read(writeColumn(write.Column), ^uint64(0))
 				if exists && latest.Timestamp > tx.startTS {
