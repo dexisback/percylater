@@ -1,6 +1,7 @@
 package percolator
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/dexisback/percylater/internal/oracle"
@@ -155,3 +156,80 @@ func TestReadDoesNotExposeUncommittedSecondary(t *testing.T) {
 }
 
 var _ = storage.VersionRef{}
+
+func TestReadResolvesRolledBackSecondaryLock(t *testing.T) {
+	store := storage.NewStore()
+	client := NewClient(store, oracle.New(0))
+
+	// T1 prewrites a primary and secondary.
+	t1 := client.Begin()
+	t1.Set("accounts", "balance", []byte("500"))
+	t1.Set("accounts", "status", []byte("active"))
+
+	if err := t1.prewrite(); err != nil {
+		t.Fatalf("prewrite failed: %v", err)
+	}
+
+	primary := t1.writes[0]
+
+	// Simulate the primary rollback being recorded, but secondary
+	// cleanup not yet having happened.
+	err := store.ApplyMutationsAndDeleteIf(
+		primary.RowKey,
+		[]storage.Mutation{
+			{
+				Column:    writeColumn(primary.Column),
+				Timestamp: t1.startTS,
+				Value: (WriteRecord{
+					Type:    WriteRollback,
+					StartTS: t1.startTS,
+				}).Encode(),
+			},
+		},
+		[]storage.VersionRef{
+			{Column: dataColumn(primary.Column), Timestamp: t1.startTS},
+			{Column: lockColumn(primary.Column), Timestamp: t1.startTS},
+		},
+		func(read func(string, uint64) (storage.Version, bool)) error {
+			version, exists := read(lockColumn(primary.Column), ^uint64(0))
+			if !exists {
+				return fmt.Errorf("primary lock missing")
+			}
+
+			lock, err := DecodeLock(version.Value)
+			if err != nil {
+				return err
+			}
+			if lock.StartTS != t1.startTS {
+				return fmt.Errorf("unexpected lock owner")
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("simulate primary rollback: %v", err)
+	}
+
+	// T2 reads the secondary. It should discover the rollback
+	// marker and clean up the secondary's provisional state.
+	t2 := client.Begin()
+	value, exists, err := t2.Read("accounts", "status")
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if exists || value != nil {
+		t.Fatalf("expected missing value, got (%q, %v)", value, exists)
+	}
+
+	// Verify secondary lock was removed.
+	_, locked := store.Read("accounts", lockColumn("status"), ^uint64(0))
+	if locked {
+		t.Fatal("expected secondary lock to be removed")
+	}
+
+	// Verify secondary provisional data was removed.
+	_, exists = store.Read("accounts", dataColumn("status"), t1.startTS)
+	if exists {
+		t.Fatal("expected secondary provisional data to be removed")
+	}
+}
