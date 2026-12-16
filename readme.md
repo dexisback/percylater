@@ -47,3 +47,17 @@ NOTE: minimal implementation of bigtable only, only enough that we're able to us
 for writing prewrites.go, we now have 2 storage options:
 ApplyMutations : Atomic batch insertion within one row
 ApplyMutationsIf: Atomic conditions check + batch insertion within one row
+
+
+---
+
+important design decision: 
+
+A transaction can span multiple rows, but our atomic storage primitive only operates on one row.
+Therefore, prewrite will acquire locks row by row. If a later row fails, we must roll back locks already acquired. We cannot simply return an error and leave those locks behind.
+
+We'll implement that rollback behavior as part of the prewrite phase rather than leave an incomplete transaction protocol.
+
+
+
+---
