@@ -68,7 +68,12 @@ func (tx *Transaction) prewrite() error {
 			StartTS: tx.startTS,
 		}).Encode()
 		if err != nil {
-			tx.rollback()
+			// tx.rollback()
+			// return err
+			rollbacErr := tx.rollback() //now returns an error
+			if rollbacErr != nil {
+				return fmt.Errorf("encode lock: %w, (rollback also failed: %w ) ", err, rollbacErr)
+			}
 			return err
 		}
 		err = tx.client.store.ApplyMutationsIf(
@@ -102,8 +107,13 @@ func (tx *Transaction) prewrite() error {
 		)
 
 		if err != nil {
-			tx.rollback()
+			rollbackErr := tx.rollback()
+			if rollbackErr != nil {
+				return fmt.Errorf("prewrite failed: %w (rollback also failed: %v)", err, rollbackErr)
+			}
 			return fmt.Errorf("prewrite failed: %w", err)
+			// tx.rollback()
+			// return fmt.Errorf("prewrite failed: %w", err)
 		}
 	}
 
