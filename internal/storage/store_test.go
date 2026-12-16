@@ -1,0 +1,209 @@
+package storage
+
+import (
+	"bytes"
+	"testing"
+)
+
+func TestPutAndRead(t *testing.T) {
+	store := NewStore()
+
+	if err := store.Put("user_1", "balance", 100, []byte("500")); err != nil {
+		t.Fatal(err)
+	}
+
+	version, ok := store.Read("user_1", "balance", 100)
+	if !ok {
+		t.Fatal("expected version to exist")
+	}
+
+	if version.Timestamp != 100 {
+		t.Fatalf("expected timestamp 100, got %d", version.Timestamp)
+	}
+
+	if string(version.Value) != "500" {
+		t.Fatalf("expected value 500, got %s", version.Value)
+	}
+}
+
+func TestReadRespectsSnapshotTimestamp(t *testing.T) {
+	store := NewStore()
+
+	for _, version := range []struct {
+		timestamp uint64
+		value     string
+	}{
+		{100, "500"},
+		{120, "400"},
+		{150, "350"},
+	} {
+		if err := store.Put(
+			"user_1",
+			"balance",
+			version.timestamp,
+			[]byte(version.value),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tests := []struct {
+		snapshotTS uint64
+		want       string
+		wantOK     bool
+	}{
+		{90, "", false},
+		{100, "500", true},
+		{130, "400", true},
+		{150, "350", true},
+	}
+
+	for _, tt := range tests {
+		got, ok := store.Read("user_1", "balance", tt.snapshotTS)
+
+		if ok != tt.wantOK {
+			t.Errorf(
+				"snapshot %d: expected ok=%v, got %v",
+				tt.snapshotTS,
+				tt.wantOK,
+				ok,
+			)
+			continue
+		}
+
+		if ok && string(got.Value) != tt.want {
+			t.Errorf(
+				"snapshot %d: expected %s, got %s",
+				tt.snapshotTS,
+				tt.want,
+				got.Value,
+			)
+		}
+	}
+}
+
+func TestApplyMutations(t *testing.T) {
+	store := NewStore()
+
+	err := store.ApplyMutations("user_1", []Mutation{
+		{Column: "balance", Timestamp: 100, Value: []byte("500")},
+		{Column: "name", Timestamp: 100, Value: []byte("Amaan")},
+	})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	balance, ok := store.Read("user_1", "balance", 100)
+	if !ok || string(balance.Value) != "500" {
+		t.Fatal("balance mutation was not applied correctly")
+	}
+
+	name, ok := store.Read("user_1", "name", 100)
+	if !ok || string(name.Value) != "Amaan" {
+		t.Fatal("name mutation was not applied correctly")
+	}
+}
+
+func TestApplyMutationsRejectsDuplicateTimestampInBatch(t *testing.T) {
+	store := NewStore()
+
+	err := store.ApplyMutations("user_1", []Mutation{
+		{Column: "balance", Timestamp: 100, Value: []byte("500")},
+		{Column: "balance", Timestamp: 100, Value: []byte("400")},
+	})
+
+	if err == nil {
+		t.Fatal("expected duplicate timestamp error")
+	}
+
+	// Neither mutation should have been applied.
+	_, ok := store.Read("user_1", "balance", 100)
+	if ok {
+		t.Fatal("batch partially applied despite validation failure")
+	}
+}
+
+func TestApplyMutationsRejectsExistingTimestamp(t *testing.T) {
+	store := NewStore()
+
+	if err := store.Put("user_1", "balance", 100, []byte("500")); err != nil {
+		t.Fatal(err)
+	}
+
+	err := store.ApplyMutations("user_1", []Mutation{
+		{Column: "name", Timestamp: 200, Value: []byte("Amaan")},
+		{Column: "balance", Timestamp: 100, Value: []byte("400")},
+	})
+
+	if err == nil {
+		t.Fatal("expected error for existing timestamp")
+	}
+
+	// The first mutation must not have been applied either.
+	_, ok := store.Read("user_1", "name", 200)
+	if ok {
+		t.Fatal("batch partially applied despite validation failure")
+	}
+
+	// The original version must remain unchanged.
+	balance, ok := store.Read("user_1", "balance", 100)
+	if !ok || string(balance.Value) != "500" {
+		t.Fatal("existing version was unexpectedly modified")
+	}
+}
+
+func TestApplyMutationsRejectsEmptyColumn(t *testing.T) {
+	store := NewStore()
+
+	err := store.ApplyMutations("user_1", []Mutation{
+		{Column: "", Timestamp: 100, Value: []byte("500")},
+	})
+
+	if err == nil {
+		t.Fatal("expected error for empty column")
+	}
+}
+
+func TestValuesAreCloned(t *testing.T) {
+	store := NewStore()
+
+	input := []byte("500")
+
+	if err := store.Put("user_1", "balance", 100, input); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutating the original input must not affect stored data.
+	input[0] = '9'
+
+	version, ok := store.Read("user_1", "balance", 100)
+	if !ok {
+		t.Fatal("expected version to exist")
+	}
+
+	if !bytes.Equal(version.Value, []byte("500")) {
+		t.Fatalf("stored value changed through input alias: %s", version.Value)
+	}
+
+	// Mutating the returned value must not affect stored data.
+	version.Value[0] = '9'
+
+	again, ok := store.Read("user_1", "balance", 100)
+	if !ok {
+		t.Fatal("expected version to exist")
+	}
+
+	if !bytes.Equal(again.Value, []byte("500")) {
+		t.Fatalf("stored value changed through returned alias: %s", again.Value)
+	}
+}
+
+func TestReadMissingRow(t *testing.T) {
+	store := NewStore()
+
+	_, ok := store.Read("missing", "balance", 100)
+	if ok {
+		t.Fatal("expected missing row to return false")
+	}
+}
