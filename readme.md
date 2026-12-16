@@ -43,3 +43,7 @@ internal/percolator: actual percolator paper implementation:
 NOTE: minimal implementation of bigtable only, only enough that we're able to use percolator 
 
 ---
+
+for writing prewrites.go, we now have 2 storage options:
+ApplyMutations : Atomic batch insertion within one row
+ApplyMutationsIf: Atomic conditions check + batch insertion within one row

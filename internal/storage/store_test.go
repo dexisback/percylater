@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 )
 
@@ -205,5 +206,86 @@ func TestReadMissingRow(t *testing.T) {
 	_, ok := store.Read("missing", "balance", 100)
 	if ok {
 		t.Fatal("expected missing row to return false")
+	}
+}
+
+func TestApplyMutationsIfConditionPasses(t *testing.T) {
+	store := NewStore()
+
+	err := store.ApplyMutationsIf(
+		"user_1",
+		[]Mutation{
+			{Column: "lock", Timestamp: 100, Value: []byte("tx_1")},
+			{Column: "data", Timestamp: 100, Value: []byte("500")},
+		},
+		func(read func(string, uint64) (Version, bool)) error {
+			_, exists := read("lock", 100)
+			if exists {
+				return fmt.Errorf("row is locked")
+			}
+			return nil
+		},
+	)
+
+	if err != nil {
+		t.Fatalf("expected operation to succeed: %v", err)
+	}
+
+	lock, ok := store.Read("user_1", "lock", 100)
+	if !ok || string(lock.Value) != "tx_1" {
+		t.Fatal("expected lock mutation to be applied")
+	}
+}
+
+func TestApplyMutationsIfConditionFails(t *testing.T) {
+	store := NewStore()
+
+	if err := store.Put("user_1", "lock", 100, []byte("tx_1")); err != nil {
+		t.Fatal(err)
+	}
+
+	err := store.ApplyMutationsIf(
+		"user_1",
+		[]Mutation{
+			{Column: "data", Timestamp: 200, Value: []byte("500")},
+		},
+		func(read func(string, uint64) (Version, bool)) error {
+			_, exists := read("lock", 200)
+			if exists {
+				return fmt.Errorf("row is locked")
+			}
+			return nil
+		},
+	)
+
+	if err == nil {
+		t.Fatal("expected condition to reject operation")
+	}
+
+	_, exists := store.Read("user_1", "data", 200)
+	if exists {
+		t.Fatal("mutation was applied despite failed condition")
+	}
+}
+
+func TestApplyMutationsIfRejectsInvalidBatch(t *testing.T) {
+	store := NewStore()
+
+	err := store.ApplyMutationsIf(
+		"user_1",
+		[]Mutation{
+			{Column: "data", Timestamp: 100, Value: []byte("500")},
+			{Column: "data", Timestamp: 100, Value: []byte("400")},
+		},
+		nil,
+	)
+
+	if err == nil {
+		t.Fatal("expected duplicate timestamp error")
+	}
+
+	_, exists := store.Read("user_1", "data", 100)
+	if exists {
+		t.Fatal("invalid batch was partially applied")
 	}
 }

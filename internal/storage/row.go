@@ -72,15 +72,19 @@ func (r *Row) getVersion(column string, snapshotTS uint64) (Version, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
+	return r.getVersionLocked(column, snapshotTS) //refactor getVersion() so we can also read a version when the row lock is already held
+
+}
+
+func (r *Row) getVersionLocked(column string, snapshotTS uint64) (Version, bool) {
 	versions, exists := r.columns[column]
 	if !exists {
 		return Version{}, false
 	}
 
-	//since versions are sorted newest first, the first visible version is the one we need
 	for _, version := range versions {
 		if version.Timestamp <= snapshotTS {
-			version.Value = slices.Clone(version.Value) //return a copy to protect internal storage
+			version.Value = slices.Clone(version.Value)
 			return version, true
 		}
 	}
@@ -96,23 +100,39 @@ type Mutation struct {
 	Value     []byte
 }
 
-func (r *Row) applyMutations(mutations []Mutation) error {
+// rowcheck inspects the row when the lock is alr held:
+type RowCheck func(
+	read func(column string, snapshotTS uint64) (Version, bool),
+) error
+
+func (r *Row) applyMutationsIf(mutations []Mutation, check RowCheck) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	// Reads performed by the condition use the lock we already hold.
+	read := func(column string, snapshotTS uint64) (Version, bool) {
+		return r.getVersionLocked(column, snapshotTS)
+	}
+
+	if check != nil {
+		if err := check(read); err != nil {
+			return err
+		}
+	}
+
+	// Validate the entire batch before applying anything.
 	for i, mutation := range mutations {
 		if mutation.Column == "" {
-			return fmt.Errorf("mutation %d column cannot be empty", i)
+			return fmt.Errorf("mutation %d: column cannot be empty", i)
 		}
-		//reject duplicate timestamps within the same column  in this batch
+
 		for j := 0; j < i; j++ {
 			previous := mutations[j]
-			if previous.Column == mutation.Column && previous.Timestamp == mutation.Timestamp {
+			if previous.Column == mutation.Column &&
+				previous.Timestamp == mutation.Timestamp {
 				return fmt.Errorf(
-					"mutation %d has duplicate timestamp %d for column %s",
-					i,
-					mutation.Timestamp,
-					mutation.Column,
+					"mutation %d: duplicate timestamp %d for column %s",
+					i, mutation.Timestamp, mutation.Column,
 				)
 			}
 		}
@@ -120,14 +140,13 @@ func (r *Row) applyMutations(mutations []Mutation) error {
 		for _, existing := range r.columns[mutation.Column] {
 			if existing.Timestamp == mutation.Timestamp {
 				return fmt.Errorf(
-					"mutation %d has duplicate timestamp %d for column %s",
-					i,
-					mutation.Timestamp,
-					mutation.Column,
+					"mutation %d: timestamp %d already exists for column %s",
+					i, mutation.Timestamp, mutation.Column,
 				)
 			}
 		}
 	}
+
 	for _, mutation := range mutations {
 		r.insertVersionLocked(mutation.Column, Version{
 			Timestamp: mutation.Timestamp,
@@ -136,6 +155,11 @@ func (r *Row) applyMutations(mutations []Mutation) error {
 	}
 
 	return nil
+}
+
+func (r *Row) applyMutations(mutations []Mutation) error {
+	return r.applyMutationsIf(mutations, nil)
+
 }
 
 func (r *Row) insertVersionLocked(column string, version Version) {

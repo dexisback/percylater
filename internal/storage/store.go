@@ -60,3 +60,12 @@ func (s *Store) ApplyMutations(rowKey string, mutations []Mutation) error {
 	row := s.getRow(rowKey)
 	return row.applyMutations(mutations)
 }
+
+func (s *Store) ApplyMutationsIf(
+	rowKey string,
+	mutations []Mutation,
+	check RowCheck,
+) error {
+	row := s.getRow(rowKey)
+	return row.applyMutationsIf(mutations, check)
+}
