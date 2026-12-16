@@ -69,3 +69,15 @@ func (s *Store) ApplyMutationsIf(
 	row := s.getRow(rowKey)
 	return row.applyMutationsIf(mutations, check)
 }
+
+func (s *Store) DeleteVersions(rowKey string, versions []VersionRef) {
+	s.mu.RLock()
+	row := s.rows[rowKey]
+	s.mu.RUnlock()
+
+	if row == nil {
+		return
+	}
+
+	row.deleteVersions(versions)
+}
