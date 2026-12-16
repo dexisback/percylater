@@ -81,3 +81,12 @@ so we're basically extending the existing rollback to now :
 for this, we need to distinguish  a commited write from a rollback write. so we now implement 2 methods, WritePut -- meaning transaction commited and WriteRollBack() -- meaning transaction aborted
 
 ---
+
+
+WAL:
+
+up until now, all of our MVCC data lived in memory. a process crash would lose everything, including commited transactions. so we implement wal
+- append mutations to the wal before applying them to memory 
+- persist records to disk 
+- replay wal on startup to recover from crashes
+- handle incomplete or corrupt trailing records
