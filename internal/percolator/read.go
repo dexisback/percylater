@@ -11,6 +11,8 @@ import (
 	"github.com/dexisback/percylater/internal/storage"
 )
 
+var writeVersion storage.Version
+
 func (tx *Transaction) Read(rowKey, column string) ([]byte, bool, error) {
 	//inspect the latest lock, including locks newer than our snapshot
 	// lockVersion, locked := tx.client.store.Read(rowKey, lockColumn(column), ^uint64(0))
@@ -22,21 +24,35 @@ func (tx *Transaction) Read(rowKey, column string) ([]byte, bool, error) {
 	// 		return nil, false, err
 	// 	}
 	// }
+	var writeRecord WriteRecord
+	exists := false
 
-	writeVersion, exists := tx.client.store.Read(
+	for _, version := range tx.client.store.Versions(
 		rowKey,
 		writeColumn(column),
-		tx.startTS,
-	)
+	) {
+		if version.Timestamp > tx.startTS {
+			continue
+		}
+
+		record, err := DecodeWriteRecord(version.Value)
+		if err != nil {
+			return nil, false, err
+		}
+
+		if record.Type == WritePut {
+			writeVersion = version
+			writeRecord = record
+			exists = true
+			break
+		}
+	}
+
 	if !exists {
 		return nil, false, nil
 	}
 
-	if len(writeVersion.Value) != 8 {
-		return nil, false, fmt.Errorf("invalid write record for %s/%s", rowKey, column)
-	}
-
-	dataTS := binary.BigEndian.Uint64(writeVersion.Value)
+	dataTS := writeRecord.StartTS
 	dataVersion, exists := tx.client.store.Read(
 		rowKey,
 		dataColumn(column),
@@ -72,15 +88,32 @@ func (tx *Transaction) resolveLock(rowKey, column string, lockVersion storage.Ve
 	var primaryCommit storage.Version
 	found := false
 
+	// for _, version := range tx.client.store.Versions(
+	//
+	//	primaryRow,
+	//	writeColumn(primaryColumn),
+	//
+	//	) {
+	//		if len(version.Value) != 8 {
+	//			continue
+	//		}
+	//
+	//		if binary.BigEndian.Uint64(version.Value) == lock.StartTS {
+	//			primaryCommit = version
+	//			found = true
+	//			break
+	//		}
+	//	}
 	for _, version := range tx.client.store.Versions(
 		primaryRow,
 		writeColumn(primaryColumn),
 	) {
-		if len(version.Value) != 8 {
-			continue
+		record, err := DecodeWriteRecord(version.Value)
+		if err != nil {
+			return fmt.Errorf("decode primary write record: %w", err)
 		}
 
-		if binary.BigEndian.Uint64(version.Value) == lock.StartTS {
+		if record.Type == WritePut && record.StartTS == lock.StartTS {
 			primaryCommit = version
 			found = true
 			break
