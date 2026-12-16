@@ -3,6 +3,8 @@ package percolator
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/dexisback/percylater/internal/storage"
+
 )
 
 //this is where the first phase happens of 2pc
@@ -32,4 +34,63 @@ func writeColumn(column string) string {
 	return writePrefix + column
 }
 
-//NOTE: write record's timestamp is the commit timestamp, while its value identifies the transaction's start timestamp.
+// NOTE: write record's timestamp is the commit timestamp, while its value identifies the transaction's start timestamp.
+func (tx *Transaction) prewrite() error {
+	if len(tx.writes) == 0 {
+		return nil
+	}
+
+	//the first write is the transaction's primary cell
+	primary := tx.writes[0].RowKey + "\x00" + tx.writes[0].Column
+
+	for _, write := range tx.writes {
+		lockValue, err := (Lock{
+			Primary: primary,
+			StartTS: tx.startTS,
+		}).Encode()
+		if err != nil {
+			tx.rollback()
+			return err
+		}
+		err = tx.client.store.ApplyMutationsIf(
+				write.RowKey,
+				[]storage.Mutation{
+					{
+						Column:    dataColumn(write.Column),
+						Timestamp: tx.startTS,
+						Value:     write.Value,
+					},
+					{
+						Column:    lockColumn(write.Column),
+						Timestamp: tx.startTS,
+						Value:     lockValue,
+					},
+				},
+				func(read func(string, uint64) (storage.Version, bool)) error {
+					// Any existing lock means another transaction owns this cell.
+					if _, exists := read(lockColumn(write.Column), ^uint64(0)); exists {
+						return fmt.Errorf("cell %s/%s is locked", write.RowKey, write.Column)
+					}
+
+					// A newer committed write means this transaction has a conflict.
+					latest, exists := read(writeColumn(write.Column), ^uint64(0))
+					if exists && latest.Timestamp > tx.startTS {
+						return fmt.Errorf("write conflict on %s/%s", write.RowKey, write.Column)
+					}
+
+					return nil
+				},
+			)
+
+			if err != nil {
+				tx.rollback()
+				return fmt.Errorf("prewrite failed: %w", err)
+			}
+		}
+
+		return nil
+	}
+
+}
+
+//uint64(0) is the maximum possible uint64. We use it to read the latest version, rather than restricting the read to the transaction's snapshot.
