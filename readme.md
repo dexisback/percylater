@@ -61,3 +61,10 @@ We'll implement that rollback behavior as part of the prewrite phase rather than
 
 
 ---
+
+ApplyMutations() -> insertion only -> (for prewrite: insert provisional data and lock versions)
+DeleteVersions () -> deletions only -> (for rollbacks: remove provisional data and locks belonging to an aborted transaction)
+ApplyMutationsAndDeleteIf() -> both insertion and deletion atomically (for when commit is done, we need to "insert" a value into write:balance , and remove its lock from lock:balance)
+
+
+---

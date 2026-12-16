@@ -28,34 +28,6 @@ func newRow() *Row {
 	}
 }
 
-func (s *Store) getRow(key string) *Row {
-	// First, check under a read lock.
-	s.mu.RLock()
-	row, exists := s.rows[key]
-	s.mu.RUnlock()
-
-	if exists {
-		return row
-	}
-
-	// Row doesn't exist, acquire the write lock to create it.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Another goroutine might have created this row while
-	// we were waiting for the write lock. Check again.
-	row, exists = s.rows[key]
-	if exists {
-		return row
-	}
-
-	// Nobody created it we can safely register a new row
-	row = newRow()
-	s.rows[key] = row
-
-	return row
-}
-
 func (r *Row) putVersion(column string, version Version) error {
 	return r.applyMutations([]Mutation{
 		{
@@ -89,8 +61,6 @@ func (r *Row) getVersionLocked(column string, snapshotTS uint64) (Version, bool)
 
 	return Version{}, false
 }
-
-//TODO 🥰🥰: duplicate versions are not rejected yet.
 
 type Mutation struct {
 	Column    string
@@ -202,4 +172,76 @@ func (r *Row) deleteVersions(versions []VersionRef) {
 			r.columns[target.Column] = existing
 		}
 	}
+}
+
+// performs multiple changes to a single row automatically
+// acquire Lock -> run condition check -> ensure incoming versions are valid and dont conflict with existing versions -> insert versions -> delete versions
+func (r *Row) applyMutationsAndDeleteIf(
+	mutations []Mutation,
+	deletions []VersionRef,
+	check RowCheck,
+) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if check != nil {
+		read := func(column string, snapshotTS uint64) (Version, bool) {
+			return r.getVersionLocked(column, snapshotTS)
+		}
+		if err := check(read); err != nil {
+			return err
+		}
+	}
+
+	// Validate every insertion before modifying anything.
+	seen := make(map[string]map[uint64]bool)
+
+	for _, mutation := range mutations {
+		if mutation.Column == "" {
+			return fmt.Errorf("column cannot be empty")
+		}
+
+		if seen[mutation.Column] == nil {
+			seen[mutation.Column] = make(map[uint64]bool)
+		}
+
+		if seen[mutation.Column][mutation.Timestamp] {
+			return fmt.Errorf("duplicate timestamp in mutation batch")
+		}
+		seen[mutation.Column][mutation.Timestamp] = true
+
+		for _, version := range r.columns[mutation.Column] {
+			if version.Timestamp == mutation.Timestamp {
+				return fmt.Errorf("version already exists")
+			}
+		}
+	}
+
+	// Insert all new versions.
+	for _, mutation := range mutations {
+		r.insertVersionLocked(mutation.Column, Version{
+			Timestamp: mutation.Timestamp,
+			Value:     append([]byte(nil), mutation.Value...),
+		})
+	}
+
+	// Delete the requested exact versions.
+	for _, ref := range deletions {
+		versions := r.columns[ref.Column]
+
+		for i, version := range versions {
+			if version.Timestamp == ref.Timestamp {
+				versions = append(versions[:i], versions[i+1:]...)
+				break
+			}
+		}
+
+		if len(versions) == 0 {
+			delete(r.columns, ref.Column)
+		} else {
+			r.columns[ref.Column] = versions
+		}
+	}
+
+	return nil
 }
