@@ -56,8 +56,6 @@ func (s *Store) getRow(key string) *Row {
 	return row
 }
 
-//TODO: make row deletion possible 🥰🥰🥰🥰🥰
-
 func (r *Row) putVersion(column string, version Version) error {
 	return r.applyMutations([]Mutation{
 		{
@@ -177,4 +175,31 @@ func (r *Row) insertVersionLocked(column string, version Version) {
 	versions[index] = version
 
 	r.columns[column] = versions
+}
+
+type VersionRef struct {
+	Column    string
+	Timestamp uint64
+}
+
+func (r *Row) deleteVersions(versions []VersionRef) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for _, target := range versions {
+		existing := r.columns[target.Column]
+
+		for i, version := range existing {
+			if version.Timestamp == target.Timestamp {
+				existing = append(existing[:i], existing[i+1:]...)
+				break
+			}
+		}
+
+		if len(existing) == 0 {
+			delete(r.columns, target.Column)
+		} else {
+			r.columns[target.Column] = existing
+		}
+	}
 }
