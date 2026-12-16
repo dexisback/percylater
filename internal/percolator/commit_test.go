@@ -7,7 +7,6 @@
 package percolator
 
 import (
-	"encoding/binary"
 	"testing"
 
 	"github.com/dexisback/percylater/internal/oracle"
@@ -44,9 +43,15 @@ func TestCommitPrimary(t *testing.T) {
 		t.Fatal("expected write record to exist")
 	}
 
-	recordedStartTS := binary.BigEndian.Uint64(writeVersion.Value)
-	if recordedStartTS != tx.startTS {
-		t.Fatalf("expected startTS %d, got %d", tx.startTS, recordedStartTS)
+	record, err := DecodeWriteRecord(writeVersion.Value)
+	if err != nil {
+		t.Fatalf("decode write record: %v", err)
+	}
+	if record.Type != WritePut {
+		t.Fatalf("expected WritePut (%d), got %d", WritePut, record.Type)
+	}
+	if record.StartTS != tx.startTS {
+		t.Fatalf("expected startTS %d, got %d", tx.startTS, record.StartTS)
 	}
 
 	if writeVersion.Timestamp != tx.commitTS {
@@ -156,11 +161,17 @@ func TestCommitMultipleCells(t *testing.T) {
 			)
 		}
 
-		recordedStartTS := binary.BigEndian.Uint64(writeVersion.Value)
-		if recordedStartTS != tx.startTS {
+		record, err := DecodeWriteRecord(writeVersion.Value)
+		if err != nil {
+			t.Fatalf("%s/%s: decode write record: %v", w.row, w.column, err)
+		}
+		if record.Type != WritePut {
+			t.Errorf("%s/%s: expected WritePut (%d), got %d", w.row, w.column, WritePut, record.Type)
+		}
+		if record.StartTS != tx.startTS {
 			t.Errorf(
 				"%s/%s: expected startTS %d, got %d",
-				w.row, w.column, tx.startTS, recordedStartTS,
+				w.row, w.column, tx.startTS, record.StartTS,
 			)
 		}
 

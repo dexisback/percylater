@@ -104,7 +104,7 @@ func (tx *Transaction) prewrite() error {
 						return fmt.Errorf("decode rollback record: %w", err)
 					}
 					if record.Type == WriteRollback && record.StartTS == tx.startTS {
-						return fmt.Errorf("transaction starting at %d is rolled back", tx.startTS)
+						return fmt.Errorf("transaction starting at %d is already rolled back", tx.startTS)
 					}
 				}
 

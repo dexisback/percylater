@@ -1,6 +1,7 @@
 package percolator
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/dexisback/percylater/internal/oracle"
@@ -112,5 +113,45 @@ func TestPrewriteFailureRollsBackEarlierWrites(t *testing.T) {
 
 	if _, ok := client.store.Read("row1", lockColumn("balance"), tx.startTS); ok {
 		t.Fatal("first cell's lock was not rolled back")
+	}
+}
+
+func TestPrewriteRejectsRolledBackTransaction(t *testing.T) {
+	store := storage.NewStore()
+	client := NewClient(store, oracle.New(0))
+
+	tx := client.Begin()
+	tx.Set("accounts", "balance", []byte("500"))
+
+	// Simulate an existing rollback marker for this startTS.
+	err := store.Put(
+		"accounts",
+		writeColumn("balance"),
+		tx.startTS,
+		(WriteRecord{
+			Type:    WriteRollback,
+			StartTS: tx.startTS,
+		}).Encode(),
+	)
+	if err != nil {
+		t.Fatalf("failed to insert rollback marker: %v", err)
+	}
+
+	err = tx.prewrite()
+	if err == nil {
+		t.Fatal("expected prewrite to reject rolled-back transaction")
+	}
+
+	if !strings.Contains(err.Error(), "already rolled back") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// No provisional data or lock should remain.
+	if _, exists := store.Read("accounts", dataColumn("balance"), tx.startTS); exists {
+		t.Fatal("unexpected provisional data")
+	}
+
+	if _, exists := store.Read("accounts", lockColumn("balance"), tx.startTS); exists {
+		t.Fatal("unexpected lock")
 	}
 }
