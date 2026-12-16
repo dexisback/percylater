@@ -111,3 +111,75 @@ func TestCommitPrimaryFailsWithoutLock(t *testing.T) {
 		t.Fatal("write record should not exist after failed commit")
 	}
 }
+
+func TestCommitMultipleCells(t *testing.T) {
+	store := storage.NewStore()
+	client := NewClient(store, oracle.New(0))
+
+	tx := client.Begin()
+	tx.Set("accounts", "balance", []byte("500"))
+	tx.Set("accounts", "status", []byte("active"))
+	tx.Set("users", "name", []byte("Amaan"))
+
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+
+	if tx.commitTS == 0 {
+		t.Fatal("expected commit timestamp")
+	}
+
+	writes := []struct {
+		row    string
+		column string
+		value  string
+	}{
+		{"accounts", "balance", "500"},
+		{"accounts", "status", "active"},
+		{"users", "name", "Amaan"},
+	}
+
+	for _, w := range writes {
+		writeVersion, exists := store.Read(
+			w.row,
+			writeColumn(w.column),
+			^uint64(0),
+		)
+		if !exists {
+			t.Fatalf("missing write record for %s/%s", w.row, w.column)
+		}
+
+		if writeVersion.Timestamp != tx.commitTS {
+			t.Errorf(
+				"%s/%s: expected commitTS %d, got %d",
+				w.row, w.column, tx.commitTS, writeVersion.Timestamp,
+			)
+		}
+
+		recordedStartTS := binary.BigEndian.Uint64(writeVersion.Value)
+		if recordedStartTS != tx.startTS {
+			t.Errorf(
+				"%s/%s: expected startTS %d, got %d",
+				w.row, w.column, tx.startTS, recordedStartTS,
+			)
+		}
+
+		dataVersion, exists := store.Read(
+			w.row,
+			dataColumn(w.column),
+			^uint64(0),
+		)
+		if !exists || string(dataVersion.Value) != w.value {
+			t.Errorf("incorrect data for %s/%s", w.row, w.column)
+		}
+
+		_, exists = store.Read(
+			w.row,
+			lockColumn(w.column),
+			^uint64(0),
+		)
+		if exists {
+			t.Errorf("lock still exists for %s/%s", w.row, w.column)
+		}
+	}
+}
