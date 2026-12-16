@@ -17,6 +17,10 @@ type WriteRecord struct {
 	StartTS uint64
 }
 
+// basically earlier we used to construct manually writeValue :=make([]byte, 8) and then binary.BigEndian.PutUint64(writeValue, tx.startTS)
+// but now we do writeValue := (WriteRecord{Type: WritePut, StartTS: tx.startTS}).Encode()
+// with this, we can now put the write type, and also encode is now a helper instead of manually constructing it now (0th byte is type now, so total 9 bytes)
+// all of this in commit.go
 func (w WriteRecord) Encode() []byte {
 	value := make([]byte, 9)
 	value[0] = byte(w.Type)

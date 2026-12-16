@@ -2,7 +2,6 @@
 package percolator
 
 import (
-	"encoding/binary"
 	"fmt"
 
 	"github.com/dexisback/percylater/internal/storage"
@@ -26,8 +25,9 @@ func (tx *Transaction) commitPrimary() error {
 
 	commitTS := tx.client.oracle.Next() //allocate a fresh timestamp for this commit
 
-	writeValue := make([]byte, 8) //the write record stores the fresh timestamp for this commit
-	binary.BigEndian.PutUint64(writeValue, tx.startTS)
+	// writeValue := make([]byte, 8) //the write record stores the fresh timestamp for this commit
+	// binary.BigEndian.PutUint64(writeValue, tx.startTS)
+	writeValue := (WriteRecord{Type: WritePut, StartTS: tx.startTS}).Encode()
 
 	err := tx.client.store.ApplyMutationsAndDeleteIf(
 		primary.RowKey,
@@ -90,9 +90,12 @@ func (tx *Transaction) commitSecondaries() error {
 	primary := tx.writes[0]
 
 	for _, write := range tx.writes[1:] {
-		writeValue := make([]byte, 8)
-		binary.BigEndian.PutUint64(writeValue, tx.startTS)
-
+		// writeValue := make([]byte, 8)
+		// binary.BigEndian.PutUint64(writeValue, tx.startTS)
+		writeValue := (WriteRecord{
+			Type:    WritePut,
+			StartTS: tx.startTS,
+		}).Encode()
 		err := tx.client.store.ApplyMutationsAndDeleteIf(
 			write.RowKey,
 			[]storage.Mutation{
