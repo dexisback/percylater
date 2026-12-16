@@ -38,3 +38,8 @@ internal/percolator: actual percolator paper implementation:
 
 
 ---
+
+
+NOTE: minimal implementation of bigtable only, only enough that we're able to use percolator 
+
+---
