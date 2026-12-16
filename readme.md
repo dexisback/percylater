@@ -68,3 +68,16 @@ ApplyMutationsAndDeleteIf() -> both insertion and deletion atomically (for when 
 
 
 ---
+
+the current rollback() deletes the transaction's provisional data and locks. it does NOT write a rollback record into the primary's write column
+
+so that's what we're going to do now, extend rollback() to write a rollback record into the primary's write column
+
+so we're basically extending the existing rollback to now :
+- insert a rollback record in the primary's write column 
+- remove the primary lock and provisional data 
+- remove secondary locks and provisional data
+
+for this, we need to distinguish  a commited write from a rollback write. so we now implement 2 methods, WritePut -- meaning transaction commited and WriteRollBack() -- meaning transaction aborted
+
+---
