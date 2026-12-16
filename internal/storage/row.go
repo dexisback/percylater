@@ -11,7 +11,10 @@
 
 package storage
 
-import "sync"
+import (
+	"slices"
+	"sync"
+)
 
 type Row struct {
 	mu      sync.RWMutex
@@ -53,3 +56,46 @@ func (s *Store) getRow(key string) *Row {
 }
 
 //TODO: make row deletion possible 🥰🥰🥰🥰🥰
+
+func (r *Row) putVersion(column string, version Version) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	// Copy the value so the caller cannot mutate our stored data.
+	version.Value = slices.Clone(version.Value)
+
+	versions := r.columns[column]
+
+	//insert the version at the current index
+	index := 0
+	for index < len(versions) &&
+		versions[index].Timestamp > version.Timestamp {
+		index++
+	}
+
+	versions = append(versions, Version{})
+	copy(versions[index+1:], versions[index:])
+	versions[index] = version
+
+	r.columns[column] = versions
+}
+
+func (r *Row) getVersion(column string, snapshotTS uint64) (Version, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	versions, exists := r.columns[column]
+	if !exists {
+		return Version{}, false
+	}
+
+	//since versions are sorted newest first, the first visible version is the one we need
+	for _, version := range versions {
+		if version.Timestamp <= snapshotTS {
+			version.Value = slices.Clone(version.Value) //return a copy to protect internal storage
+			return version, true
+		}
+	}
+
+	return Version{}, false
+}
