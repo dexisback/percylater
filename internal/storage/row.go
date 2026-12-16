@@ -99,3 +99,26 @@ func (r *Row) getVersion(column string, snapshotTS uint64) (Version, bool) {
 
 	return Version{}, false
 }
+
+//TODO 🥰🥰: duplicate versions are not rejected yet.
+
+func (s *Store) Put(rowKey, column string, timestamp uint64, value []byte) {
+	row := s.getRow(rowKey) //put calls getRow, which creates the row if it doesnt exist (unlike Read())
+
+	row.putVersion(column, Version{
+		Timestamp: int64(timestamp),
+		Value:     value,
+	})
+
+}
+
+func (s *Store) Read(rowKey, column string, snapshotTS uint64) (Version, bool) {
+	s.mu.RLock()
+	row, exists := s.rows[rowKey]
+	s.mu.RUnlock()
+	if !exists {
+		return Version{}, false
+	}
+	//else:
+	return row.getVersion(column, snapshotTS)
+}
