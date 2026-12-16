@@ -7,9 +7,9 @@ import (
 )
 
 func (tx *Transaction) Read(rowKey, column string) ([]byte, bool, error) {
-	if _, locked := tx.client.store.Read(rowKey, lockColumn(column), tx.startTS); locked {
-		return nil, false, fmt.Errorf("cell %s/%s is locked", rowKey, column)
-	}
+	// if _, locked := tx.client.store.Read(rowKey, lockColumn(column), tx.startTS); locked {
+	// 	return nil, false, fmt.Errorf("cell %s/%s is locked", rowKey, column)
+	// }
 
 	writeVersion, exists := tx.client.store.Read(
 		rowKey,
