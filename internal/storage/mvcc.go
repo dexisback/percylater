@@ -3,7 +3,7 @@
 package storage
 
 type Version struct {
-	Timestamp int64
+	Timestamp uint64
 	Value     []byte
 }
 
