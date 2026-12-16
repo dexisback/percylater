@@ -1,6 +1,11 @@
 package percolator
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/dexisback/percylater/internal/oracle"
+	"github.com/dexisback/percylater/internal/storage"
+)
 
 func TestReadMissingCell(t *testing.T) {
 	client := newTestClient()
@@ -74,3 +79,79 @@ func TestReadRespectsLocksByTimestamp(t *testing.T) {
 		t.Fatalf("expected uncommitted newer write to be invisible, got (%q, %v)", val, ok)
 	}
 }
+
+func TestReadResolvesCommittedSecondaryLock(t *testing.T) {
+	store := storage.NewStore()
+	client := NewClient(store, oracle.New(0))
+
+	// T1 writes a primary and a secondary cell.
+	t1 := client.Begin()
+	t1.Set("accounts", "balance", []byte("500"))
+	t1.Set("accounts", "status", []byte("active"))
+
+	if err := t1.prewrite(); err != nil {
+		t.Fatalf("prewrite failed: %v", err)
+	}
+
+	// Commit only the primary, simulating a crash before secondary commit.
+	if err := t1.commitPrimary(); err != nil {
+		t.Fatalf("primary commit failed: %v", err)
+	}
+
+	// T2 reads the secondary after T1's commit.
+	t2 := client.Begin()
+	value, exists, err := t2.Read("accounts", "status")
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+
+	if !exists {
+		t.Fatal("expected value to exist")
+	}
+
+	if string(value) != "active" {
+		t.Fatalf("expected active, got %s", value)
+	}
+
+	// Lazy resolution should have removed T1's secondary lock.
+	_, locked := store.Read(
+		"accounts",
+		lockColumn("status"),
+		^uint64(0),
+	)
+	if locked {
+		t.Fatal("expected secondary lock to be resolved")
+	}
+}
+
+func TestReadDoesNotExposeUncommittedSecondary(t *testing.T) {
+	store := storage.NewStore()
+	client := NewClient(store, oracle.New(0))
+
+	t1 := client.Begin()
+	t1.Set("accounts", "balance", []byte("500"))
+	t1.Set("accounts", "status", []byte("active"))
+
+	if err := t1.prewrite(); err != nil {
+		t.Fatalf("prewrite failed: %v", err)
+	}
+
+	// T1 has not committed its primary.
+	t2 := client.Begin()
+	_, _, err := t2.Read("accounts", "status")
+	if err == nil {
+		t.Fatal("expected read to fail on an unresolved lock")
+	}
+
+	// The lock must remain; T2 must not roll back another active transaction.
+	_, locked := store.Read(
+		"accounts",
+		lockColumn("status"),
+		^uint64(0),
+	)
+	if !locked {
+		t.Fatal("expected unresolved secondary lock to remain")
+	}
+}
+
+var _ = storage.VersionRef{}
