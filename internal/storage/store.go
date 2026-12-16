@@ -119,3 +119,13 @@ func (s *Store) getRow(key string) *Row {
 
 	return row
 }
+
+// Versions returns all versions of a column, newest first.
+func (s *Store) Versions(rowKey, column string) []Version {
+	row := s.getRow(rowKey)
+	if row == nil {
+		return nil
+	}
+
+	return row.getVersions(column)
+}

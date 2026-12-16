@@ -245,3 +245,20 @@ func (r *Row) applyMutationsAndDeleteIf(
 
 	return nil
 }
+
+func (r *Row) getVersions(column string) []Version {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	versions := r.columns[column]
+	result := make([]Version, len(versions))
+
+	for i, version := range versions {
+		result[i] = Version{
+			Timestamp: version.Timestamp,
+			Value:     slices.Clone(version.Value),
+		}
+	}
+
+	return result
+}
