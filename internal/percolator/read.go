@@ -3,21 +3,25 @@ package percolator
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/dexisback/percylater/internal/storage"
 )
 
 func (tx *Transaction) Read(rowKey, column string) ([]byte, bool, error) {
 	//inspect the latest lock, including locks newer than our snapshot
-	lockVersion, locked := tx.client.store.Read(rowKey, lockColumn(column), ^uint64(0))
-
-	if locked && lockVersion.Timestamp <= tx.startTS {
-		if err := tx.resolveLock(rowKey, column, lockVersion); err != nil {
-			return nil, false, err
-		}
+	// lockVersion, locked := tx.client.store.Read(rowKey, lockColumn(column), ^uint64(0))
+	if err := tx.resolveLockWithWait(rowKey, column); err != nil {
+		return nil, false, err
 	}
+	// if locked && lockVersion.Timestamp <= tx.startTS {
+	// 	if err := tx.resolveLock(rowKey, column, lockVersion); err != nil {
+	// 		return nil, false, err
+	// 	}
+	// }
 
 	writeVersion, exists := tx.client.store.Read(
 		rowKey,
@@ -85,7 +89,12 @@ func (tx *Transaction) resolveLock(rowKey, column string, lockVersion storage.Ve
 
 	if !found {
 		//the primary has not commited. dont expose provisional data
-		return fmt.Errorf("transaction starting at %d is still locked", lock.StartTS)
+		// return fmt.Errorf("transaction starting at %d is still locked", lock.StartTS)
+		return fmt.Errorf(
+			"%w: transaction starting at %d",
+			errLockUnresolved,
+			lock.StartTS,
+		)
 	}
 	// The primary's commit timestamp is the commit timestamp for every cell.
 	commitTS := primaryCommit.Timestamp
@@ -133,4 +142,59 @@ func (tx *Transaction) resolveLock(rowKey, column string, lockVersion storage.Ve
 
 	return nil
 
+}
+
+// helper. repeatedly inspect the lock until: the lock disappears, the lock gets resolved, the configured timeout expires
+var errLockUnresolved = errors.New("lock is unresolved")
+
+func (tx *Transaction) resolveLockWithWait(rowKey, column string) error {
+	timeout := tx.client.config.LockWaitTimeout
+	retryInterval := tx.client.config.LockRetryInterval
+
+	if timeout <= 0 {
+		return fmt.Errorf("lock wait timeout must be positive")
+	}
+	if retryInterval <= 0 {
+		return fmt.Errorf("lock retry interval must be positive")
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	ticker := time.NewTicker(retryInterval)
+	defer ticker.Stop()
+
+	for {
+		lockVersion, locked := tx.client.store.Read(
+			rowKey,
+			lockColumn(column),
+			^uint64(0),
+		)
+
+		// No lock, or a lock newer than our snapshot: continue reading.
+		if !locked || lockVersion.Timestamp > tx.startTS {
+			return nil
+		}
+
+		err := tx.resolveLock(rowKey, column, lockVersion)
+		if err == nil {
+			return nil
+		}
+
+		// Only retry unresolved locks. Malformed metadata and other
+		// errors should be returned immediately.
+		if !errors.Is(err, errLockUnresolved) {
+			return err
+		}
+
+		select {
+		case <-timer.C:
+			return fmt.Errorf(
+				"timed out waiting for lock on %s/%s",
+				rowKey,
+				column,
+			)
+		case <-ticker.C:
+		}
+	}
 }
