@@ -12,6 +12,7 @@
 package storage
 
 import (
+	"fmt"
 	"slices"
 	"sync"
 )
@@ -121,4 +122,58 @@ func (s *Store) Read(rowKey, column string, snapshotTS uint64) (Version, bool) {
 	}
 	//else:
 	return row.getVersion(column, snapshotTS)
+}
+
+type Mutation struct {
+	Column    string
+	Timestamp uint64
+	Value     []byte
+}
+
+func (r *Row) applyMutations(mutations []Mutation) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for i, mutation := range mutations {
+		if mutation.Column == "" {
+			return fmt.Errorf("mutation %d column cannot be empty", i)
+
+		}
+		//reject duplicate timestamps within the same column  in this batch
+		for j := 0; j < i; j++ {
+			previous := mutations[j]
+			if previous.Column == mutation.Column && previous.Timestamp == mutation.Timestamp {
+				return fmt.Errorf(
+					"mutation %d has duplicate timestamp %d for column %s",
+					i,
+					mutation.Timestamp,
+					mutation.Column,
+				)
+			}
+		}
+		for _, mutation := range mutations {
+			r.insertVersionLocked(mutation.Column, Version{
+				Timestamp: int64(mutation.Timestamp),
+				Value:     slices.Clone(mutation.Value),
+			})
+		}
+		return nil
+	}
+}
+
+func (r *Row) insertVersionLocked(column string, version Version) {
+	versions := r.columns[column]
+
+	//sort by descending timestamp
+	index := 0
+	for index < len(versions) &&
+		versions[index].Timestamp > version.Timestamp {
+		index++
+	}
+
+	versions = append(versions, Version{})
+	copy(versions[index+1:], versions[index:])
+	versions[index] = version
+
+	r.columns[column] = versions
 }
