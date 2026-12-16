@@ -2,7 +2,6 @@
 package percolator
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,8 +9,6 @@ import (
 
 	"github.com/dexisback/percylater/internal/storage"
 )
-
-var writeVersion storage.Version
 
 func (tx *Transaction) Read(rowKey, column string) ([]byte, bool, error) {
 	//inspect the latest lock, including locks newer than our snapshot
@@ -41,7 +38,6 @@ func (tx *Transaction) Read(rowKey, column string) ([]byte, bool, error) {
 		}
 
 		if record.Type == WritePut {
-			writeVersion = version
 			writeRecord = record
 			exists = true
 			break
@@ -84,26 +80,11 @@ func (tx *Transaction) resolveLock(rowKey, column string, lockVersion storage.Ve
 	primaryRow := lock.Primary[:separator]
 	primaryColumn := lock.Primary[separator+1:]
 
-	//search the primary's historical write records for this tx :
+	// Search the primary's historical write records for this transaction.
 	var primaryCommit storage.Version
 	found := false
+	rolledBack := false
 
-	// for _, version := range tx.client.store.Versions(
-	//
-	//	primaryRow,
-	//	writeColumn(primaryColumn),
-	//
-	//	) {
-	//		if len(version.Value) != 8 {
-	//			continue
-	//		}
-	//
-	//		if binary.BigEndian.Uint64(version.Value) == lock.StartTS {
-	//			primaryCommit = version
-	//			found = true
-	//			break
-	//		}
-	//	}
 	for _, version := range tx.client.store.Versions(
 		primaryRow,
 		writeColumn(primaryColumn),
@@ -113,26 +94,76 @@ func (tx *Transaction) resolveLock(rowKey, column string, lockVersion storage.Ve
 			return fmt.Errorf("decode primary write record: %w", err)
 		}
 
-		if record.Type == WritePut && record.StartTS == lock.StartTS {
+		if record.StartTS != lock.StartTS {
+			continue
+		}
+
+		if record.Type == WritePut {
 			primaryCommit = version
 			found = true
 			break
 		}
+
+		if record.Type == WriteRollback {
+			rolledBack = true
+			break
+		}
+	}
+
+	// Verify the secondary lock still belongs to this transaction before mutating it.
+	verifySecondaryLock := func(read func(string, uint64) (storage.Version, bool)) error {
+		current, exists := read(lockColumn(column), ^uint64(0))
+		if !exists || current.Timestamp != lock.StartTS {
+			return fmt.Errorf("secondary lock no longer exists")
+		}
+
+		currentLock, err := DecodeLock(current.Value)
+		if err != nil {
+			return fmt.Errorf("decode secondary lock: %w", err)
+		}
+
+		if currentLock.StartTS != lock.StartTS ||
+			currentLock.Primary != lock.Primary {
+			return fmt.Errorf("secondary lock ownership mismatch")
+		}
+
+		return nil
+	}
+
+	if rolledBack {
+		err = tx.client.store.ApplyMutationsAndDeleteIf(
+			rowKey,
+			nil,
+			[]storage.VersionRef{
+				{
+					Column:    dataColumn(column),
+					Timestamp: lock.StartTS,
+				},
+				{
+					Column:    lockColumn(column),
+					Timestamp: lock.StartTS,
+				},
+			},
+			verifySecondaryLock,
+		)
+		if err != nil {
+			return fmt.Errorf("resolve rolled-back secondary: %w", err)
+		}
+
+		return nil
 	}
 
 	if !found {
-		//the primary has not commited. dont expose provisional data
-		// return fmt.Errorf("transaction starting at %d is still locked", lock.StartTS)
-		return fmt.Errorf(
-			"%w: transaction starting at %d",
-			errLockUnresolved,
-			lock.StartTS,
-		)
+		// The primary has neither committed nor rolled back yet.
+		return fmt.Errorf("%w: transaction starting at %d", errLockUnresolved, lock.StartTS)
 	}
+
 	// The primary's commit timestamp is the commit timestamp for every cell.
 	commitTS := primaryCommit.Timestamp
-	writeValue := make([]byte, 8)
-	binary.BigEndian.PutUint64(writeValue, lock.StartTS)
+	writeValue := (WriteRecord{
+		Type:    WritePut,
+		StartTS: lock.StartTS,
+	}).Encode()
 
 	// finish committing this secondary and remove its lock atomically
 	err = tx.client.store.ApplyMutationsAndDeleteIf(
@@ -150,24 +181,7 @@ func (tx *Transaction) resolveLock(rowKey, column string, lockVersion storage.Ve
 				Timestamp: lock.StartTS,
 			},
 		},
-		func(read func(string, uint64) (storage.Version, bool)) error {
-			current, exists := read(lockColumn(column), ^uint64(0))
-			if !exists || current.Timestamp != lock.StartTS {
-				return fmt.Errorf("secondary lock no longer exists")
-			}
-
-			currentLock, err := DecodeLock(current.Value)
-			if err != nil {
-				return fmt.Errorf("decode secondary lock: %w", err)
-			}
-
-			if currentLock.StartTS != lock.StartTS ||
-				currentLock.Primary != lock.Primary {
-				return fmt.Errorf("secondary lock ownership mismatch")
-			}
-
-			return nil
-		},
+		verifySecondaryLock,
 	)
 	if err != nil {
 		return fmt.Errorf("resolve secondary lock: %w", err)
