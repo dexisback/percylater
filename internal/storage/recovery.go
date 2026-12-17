@@ -6,7 +6,7 @@ import (
 )
 
 // openstore opens the wal and reconstructs the in memory store
-func openstore(dataDir string) (*Store, error) {
+func OpenStore(dataDir string) (*Store, error) {
 	walPath := filepath.Join(dataDir, "wal.log") //construct the wal path
 
 	wal, err := OpenWAL(walPath) //wal file
