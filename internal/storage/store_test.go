@@ -289,3 +289,17 @@ func TestApplyMutationsIfRejectsInvalidBatch(t *testing.T) {
 		t.Fatal("invalid batch was partially applied")
 	}
 }
+
+func TestStoreMaxTimestamp(t *testing.T) {
+	store := NewStore()
+
+	_ = store.Put("row1", "data", 100, []byte("a"))
+	_ = store.Put("row1", "lock", 150, []byte("b"))
+	_ = store.Put("row2", "write", 120, []byte("c"))
+
+	got := store.MaxTimestamp()
+
+	if got != 150 {
+		t.Fatalf("MaxTimestamp() = %d, want 150", got)
+	}
+}
