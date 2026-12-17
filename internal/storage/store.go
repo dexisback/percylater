@@ -10,12 +10,41 @@ import "sync"
 type Store struct {
 	mu   sync.RWMutex
 	rows map[string]*Row
+	wal  *WAL
 }
 
 func NewStore() *Store {
+	return newStore(nil)
+}
+
+func NewStoreWithWAL(wal *WAL) *Store {
+	return newStore(wal)
+}
+
+func newStore(wal *WAL) *Store {
 	return &Store{
 		rows: make(map[string]*Row),
+		wal:  wal,
 	}
+}
+
+func (s *Store) Put(rowKey, column string, timestamp uint64, value []byte) error {
+	row := s.getRow(rowKey)
+	mutation := Mutation{
+		Column:    column,
+		Timestamp: timestamp,
+		Value:     value,
+	}
+
+	persist := s.persistFunc(WALRecord{
+		RowKey:    rowKey,
+		Mutations: []Mutation{mutation},
+	})
+
+	return row.putVersion(column, Version{
+		Timestamp: timestamp,
+		Value:     value,
+	}, persist)
 }
 
 //our storage engine will be conceptually implemented like this:
@@ -35,15 +64,6 @@ func NewStore() *Store {
 //- Store.mu: protects the rows map itself.
 //- Row.mu: protects the contents of an individual row
 
-func (s *Store) Put(rowKey, column string, timestamp uint64, value []byte) error {
-	row := s.getRow(rowKey) //put calls getRow, which creates the row if it doesnt exist (unlike Read())
-
-	return row.putVersion(column, Version{
-		Timestamp: timestamp,
-		Value:     value,
-	})
-}
-
 func (s *Store) Read(rowKey, column string, snapshotTS uint64) (Version, bool) {
 	s.mu.RLock()
 	row, exists := s.rows[rowKey]
@@ -56,9 +76,19 @@ func (s *Store) Read(rowKey, column string, snapshotTS uint64) (Version, bool) {
 }
 
 // ApplyMutations automatically applies multiple mutations to one row
-func (s *Store) ApplyMutations(rowKey string, mutations []Mutation) error {
+
+func (s *Store) ApplyMutations(
+	rowKey string,
+	mutations []Mutation,
+) error {
 	row := s.getRow(rowKey)
-	return row.applyMutations(mutations)
+
+	persist := s.persistFunc(WALRecord{
+		RowKey:    rowKey,
+		Mutations: mutations,
+	})
+
+	return row.applyMutations(mutations, persist)
 }
 
 func (s *Store) ApplyMutationsIf(
@@ -67,19 +97,46 @@ func (s *Store) ApplyMutationsIf(
 	check RowCheck,
 ) error {
 	row := s.getRow(rowKey)
-	return row.applyMutationsIf(mutations, check)
+
+	persist := s.persistFunc(WALRecord{
+		RowKey:    rowKey,
+		Mutations: mutations,
+	})
+
+	return row.applyMutationsIf(mutations, check, persist)
 }
 
-func (s *Store) DeleteVersions(rowKey string, versions []VersionRef) {
+//
+// func (s *Store) DeleteVersions(rowKey string, versions []VersionRef) {
+// 	s.mu.RLock()
+// 	row := s.rows[rowKey]
+// 	s.mu.RUnlock()
+//
+// 	if row == nil {
+// 		return
+// 	}
+//
+// 	row.deleteVersions(versions)
+// }
+
+func (s *Store) DeleteVersions(
+	rowKey string,
+	versions []VersionRef,
+) error {
 	s.mu.RLock()
 	row := s.rows[rowKey]
 	s.mu.RUnlock()
 
 	if row == nil {
-		return
+		return nil
 	}
 
-	row.deleteVersions(versions)
+	persist := s.persistFunc(WALRecord{
+		RowKey:    rowKey,
+		Deletions: versions,
+	})
+
+	return row.deleteVersions(versions, persist)
 }
 
 func (s *Store) ApplyMutationsAndDeleteIf(
@@ -89,7 +146,29 @@ func (s *Store) ApplyMutationsAndDeleteIf(
 	check RowCheck,
 ) error {
 	row := s.getRow(rowKey)
-	return row.applyMutationsAndDeleteIf(mutations, deletions, check)
+
+	persist := s.persistFunc(WALRecord{
+		RowKey:    rowKey,
+		Mutations: mutations,
+		Deletions: deletions,
+	})
+
+	return row.applyMutationsAndDeleteIf(
+		mutations,
+		deletions,
+		check,
+		persist,
+	)
+}
+
+func (s *Store) persistFunc(record WALRecord) func() error {
+	if s.wal == nil {
+		return nil
+	}
+
+	return func() error {
+		return s.wal.Append(record)
+	}
 }
 
 func (s *Store) getRow(key string) *Row {
@@ -122,7 +201,10 @@ func (s *Store) getRow(key string) *Row {
 
 // Versions returns all versions of a column, newest first.
 func (s *Store) Versions(rowKey, column string) []Version {
-	row := s.getRow(rowKey)
+	s.mu.RLock()
+	row := s.rows[rowKey]
+	s.mu.RUnlock()
+
 	if row == nil {
 		return nil
 	}

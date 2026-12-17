@@ -28,14 +28,14 @@ func newRow() *Row {
 	}
 }
 
-func (r *Row) putVersion(column string, version Version) error {
+func (r *Row) putVersion(column string, version Version, persist func() error) error {
 	return r.applyMutations([]Mutation{
 		{
 			Column:    column,
 			Timestamp: version.Timestamp,
 			Value:     version.Value,
 		},
-	})
+	}, persist)
 }
 
 func (r *Row) getVersion(column string, snapshotTS uint64) (Version, bool) {
@@ -73,7 +73,7 @@ type RowCheck func(
 	read func(column string, snapshotTS uint64) (Version, bool),
 ) error
 
-func (r *Row) applyMutationsIf(mutations []Mutation, check RowCheck) error {
+func (r *Row) applyMutationsIf(mutations []Mutation, check RowCheck, persist func() error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -114,7 +114,12 @@ func (r *Row) applyMutationsIf(mutations []Mutation, check RowCheck) error {
 			}
 		}
 	}
-
+	// Persist the operation before making it visible in memory.
+	if persist != nil {
+		if err := persist(); err != nil {
+			return fmt.Errorf("persist mutations: %w", err)
+		}
+	}
 	for _, mutation := range mutations {
 		r.insertVersionLocked(mutation.Column, Version{
 			Timestamp: mutation.Timestamp,
@@ -125,8 +130,8 @@ func (r *Row) applyMutationsIf(mutations []Mutation, check RowCheck) error {
 	return nil
 }
 
-func (r *Row) applyMutations(mutations []Mutation) error {
-	return r.applyMutationsIf(mutations, nil)
+func (r *Row) applyMutations(mutations []Mutation, persist func() error) error {
+	return r.applyMutationsIf(mutations, nil, persist)
 
 }
 
@@ -152,9 +157,14 @@ type VersionRef struct {
 	Timestamp uint64
 }
 
-func (r *Row) deleteVersions(versions []VersionRef) {
+func (r *Row) deleteVersions(versions []VersionRef, persist func() error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if persist != nil {
+		if err := persist(); err != nil {
+			return fmt.Errorf("persist deletions: %w", err)
+		}
+	}
 
 	for _, target := range versions {
 		existing := r.columns[target.Column]
@@ -172,6 +182,8 @@ func (r *Row) deleteVersions(versions []VersionRef) {
 			r.columns[target.Column] = existing
 		}
 	}
+
+	return nil
 }
 
 // performs multiple changes to a single row automatically
@@ -180,6 +192,7 @@ func (r *Row) applyMutationsAndDeleteIf(
 	mutations []Mutation,
 	deletions []VersionRef,
 	check RowCheck,
+	persist func() error,
 ) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -216,7 +229,11 @@ func (r *Row) applyMutationsAndDeleteIf(
 			}
 		}
 	}
-
+	if persist != nil {
+		if err := persist(); err != nil {
+			return fmt.Errorf("persist row operation: %w", err)
+		}
+	}
 	// Insert all new versions.
 	for _, mutation := range mutations {
 		r.insertVersionLocked(mutation.Column, Version{
@@ -262,3 +279,7 @@ func (r *Row) getVersions(column string) []Version {
 
 	return result
 }
+
+// persist is a callback that lets Row ask Store to write an operation to the WAL before modifying memory.
+// Why a callback instead of directly calling WAL.Append() inside Row?
+// Because Row shouldn't know about the WAL. Its responsibility is managing row data and synchronization. Store owns the storage lifecycle, including the WAL.

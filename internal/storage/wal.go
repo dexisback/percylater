@@ -11,10 +11,13 @@ import (
 	"sync"
 )
 
-//The WAL itself knows nothing about MVCC or transactions; it only persists and replays storage operations.
-//WALRecord represents one atomic row operation.
-//One deliberate limitation: a complete record with a bad checksum currently stops recovery with an error.
-//We only truncate incomplete trailing records; we don't silently discard potentially valid committed data.
+//binary-framed, append only wal
+// has a 4 byte record length
+// has a 4 byte crc32 checksum
+// json encoded mutation record
+// fsync before returning success
+// replay records in order to restart
+//Each record captures a row's mutations and deletions together, preserving atomic row operations.
 
 const (
 	walHeaderSize = 8
@@ -47,6 +50,7 @@ func OpenWAL(path string) (*WAL, error) {
 	return &WAL{file: file}, nil
 }
 
+// Append persists one complete row operation before returning
 func (w *WAL) Append(record WALRecord) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
