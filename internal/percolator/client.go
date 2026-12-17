@@ -3,6 +3,8 @@
 package percolator
 
 import (
+	"fmt"
+
 	"github.com/dexisback/percylater/internal/config"
 	"github.com/dexisback/percylater/internal/oracle"
 	"github.com/dexisback/percylater/internal/storage"
@@ -25,4 +27,29 @@ func NewClient(store *storage.Store, oracle *oracle.Oracle, configs ...config.Co
 		oracle: oracle,
 		config: cfg,
 	}
+}
+
+func OpenClient(cfg config.Config) (*Client, error) {
+	var (
+		store *storage.Store
+		err   error
+	)
+
+	if cfg.DataDir == "" {
+		store = storage.NewStore()
+	} else {
+		store, err = storage.OpenStore(cfg.DataDir)
+		if err != nil {
+			return nil, fmt.Errorf("open storage: %w", err)
+		}
+	}
+
+	ts := store.MaxTimestamp()
+	oracle := oracle.New(ts)
+
+	return NewClient(store, oracle, cfg), nil
+}
+
+func (c *Client) Close() error {
+	return c.store.Close()
 }

@@ -211,3 +211,27 @@ func (s *Store) Versions(rowKey, column string) []Version {
 
 	return row.getVersions(column)
 }
+
+func (s *Store) MaxTimestamp() uint64 {
+	s.mu.RLock()
+
+	rows := make([]*Row, 0, len(s.rows))
+	for _, row := range s.rows {
+		rows = append(rows, row) //we're copying the pointers to the existing rows, not copying the actual row data in itself!
+	}
+
+	s.mu.RUnlock()
+
+	var max uint64
+
+	for _, row := range rows {
+		if timestamp := row.maxTimestamp(); timestamp > max {
+			max = timestamp
+		}
+	}
+
+	return max
+}
+
+//the store contains a map of rows. each row contains multiple columns, and each column contains multiple versions
+//we need to find the highest timestamp across all rows and all columns

@@ -280,6 +280,24 @@ func (r *Row) getVersions(column string) []Version {
 	return result
 }
 
+// jus a helper nvm:
+func (r *Row) maxTimestamp() uint64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	var max uint64
+
+	for _, versions := range r.columns {
+		for _, version := range versions {
+			if version.Timestamp > max {
+				max = version.Timestamp
+			}
+		}
+	}
+
+	return max
+}
+
 // persist is a callback that lets Row ask Store to write an operation to the WAL before modifying memory.
 // Why a callback instead of directly calling WAL.Append() inside Row?
 // Because Row shouldn't know about the WAL. Its responsibility is managing row data and synchronization. Store owns the storage lifecycle, including the WAL.

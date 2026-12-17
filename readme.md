@@ -90,3 +90,9 @@ up until now, all of our MVCC data lived in memory. a process crash would lose e
 - persist records to disk 
 - replay wal on startup to recover from crashes
 - handle incomplete or corrupt trailing records
+
+
+---
+
+
+Row.maxTimestamp() finds the maximum within one row; Store.MaxTimestamp() finds the maximum across the entire database.
