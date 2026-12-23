@@ -234,11 +234,12 @@ func (c *Client) matchingObservers(rowKey, column string, skipChain []string) []
 // that must be persisted atomically in the same single-row operation.
 func (c *Client) buildCommitMutations(
 	rowKey, column string,
+	writeType WriteType,
 	startTS, commitTS uint64,
 	observerChain []string,
 ) ([]storage.Mutation, error) {
 	writeValue := (WriteRecord{
-		Type:    WritePut,
+		Type:    writeType,
 		StartTS: startTS,
 	}).Encode()
 

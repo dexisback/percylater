@@ -33,6 +33,7 @@ const (
 type Lock struct {
 	Primary       string   `json:"primary"`
 	StartTS       uint64   `json:"start_ts"`
+	Delete        bool     `json:"delete,omitempty"`
 	ObserverChain []string `json:"observer_chain,omitempty"`
 }
 
@@ -88,6 +89,7 @@ func (tx *Transaction) prewrite() error {
 		lockValue, err := (Lock{
 			Primary:       primary,
 			StartTS:       tx.startTS,
+			Delete:        write.Delete,
 			ObserverChain: tx.observerChain,
 		}).Encode()
 		if err != nil {
@@ -99,20 +101,24 @@ func (tx *Transaction) prewrite() error {
 			}
 			return err
 		}
+
+		mutations := make([]storage.Mutation, 0, 2)
+		if !write.Delete {
+			mutations = append(mutations, storage.Mutation{
+				Column:    dataColumn(write.Column),
+				Timestamp: tx.startTS,
+				Value:     write.Value,
+			})
+		}
+		mutations = append(mutations, storage.Mutation{
+			Column:    lockColumn(write.Column),
+			Timestamp: tx.startTS,
+			Value:     lockValue,
+		})
+
 		err = tx.client.store.ApplyMutationsIf(
 			write.RowKey,
-			[]storage.Mutation{
-				{
-					Column:    dataColumn(write.Column),
-					Timestamp: tx.startTS,
-					Value:     write.Value,
-				},
-				{
-					Column:    lockColumn(write.Column),
-					Timestamp: tx.startTS,
-					Value:     lockValue,
-				},
-			},
+			mutations,
 			func(read func(string, uint64) (storage.Version, bool)) error {
 				// Any existing lock means another transaction owns this cell.
 				if _, exists := read(lockColumn(write.Column), ^uint64(0)); exists {

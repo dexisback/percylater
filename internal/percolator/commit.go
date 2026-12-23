@@ -25,9 +25,15 @@ func (tx *Transaction) commitPrimary() error {
 
 	commitTS := tx.client.oracle.Next() //allocate a fresh timestamp for this commit
 
+	writeType := WritePut
+	if primary.Delete {
+		writeType = WriteDelete
+	}
+
 	mutations, err := tx.client.buildCommitMutations(
 		primary.RowKey,
 		primary.Column,
+		writeType,
 		tx.startTS,
 		commitTS,
 		tx.observerChain,
@@ -102,9 +108,14 @@ func (tx *Transaction) commitSecondaries() error {
 	primaryID := primary.RowKey + "\x00" + primary.Column
 
 	for _, write := range tx.writes[1:] {
+		writeType := WritePut
+		if write.Delete {
+			writeType = WriteDelete
+		}
 		mutations, err := tx.client.buildCommitMutations(
 			write.RowKey,
 			write.Column,
+			writeType,
 			tx.startTS,
 			tx.commitTS,
 			tx.observerChain,

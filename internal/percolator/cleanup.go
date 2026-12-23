@@ -73,7 +73,7 @@ func (tx *Transaction) rollback() error {
 				return fmt.Errorf("decode primary write record: %w", decodeErr)
 			}
 
-			if record.Type == WritePut && record.StartTS == tx.startTS {
+			if (record.Type == WritePut || record.Type == WriteDelete) && record.StartTS == tx.startTS {
 				return fmt.Errorf("transaction %d is already committed", tx.startTS)
 			}
 		}

@@ -42,6 +42,9 @@ func (tx *Transaction) Read(rowKey, column string) ([]byte, bool, error) {
 			exists = true
 			break
 		}
+		if record.Type == WriteDelete {
+			return nil, false, nil
+		}
 	}
 
 	if !exists {
@@ -98,7 +101,7 @@ func (tx *Transaction) resolveLock(rowKey, column string, lockVersion storage.Ve
 			continue
 		}
 
-		if record.Type == WritePut {
+		if record.Type == WritePut || record.Type == WriteDelete {
 			primaryCommit = version
 			found = true
 			break
@@ -160,9 +163,14 @@ func (tx *Transaction) resolveLock(rowKey, column string, lockVersion storage.Ve
 
 	// The primary's commit timestamp is the commit timestamp for every cell.
 	commitTS := primaryCommit.Timestamp
+	writeType := WritePut
+	if lock.Delete {
+		writeType = WriteDelete
+	}
 	mutations, err := tx.client.buildCommitMutations(
 		rowKey,
 		column,
+		writeType,
 		lock.StartTS,
 		commitTS,
 		lock.ObserverChain,

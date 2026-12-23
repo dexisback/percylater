@@ -10,6 +10,7 @@ type WriteType byte
 const (
 	WritePut WriteType = iota + 1
 	WriteRollback
+	WriteDelete
 )
 
 type WriteRecord struct {
@@ -38,7 +39,7 @@ func DecodeWriteRecord(value []byte) (WriteRecord, error) {
 		StartTS: binary.BigEndian.Uint64(value[1:]),
 	}
 
-	if record.Type != WritePut && record.Type != WriteRollback {
+	if record.Type != WritePut && record.Type != WriteRollback && record.Type != WriteDelete {
 		return WriteRecord{}, fmt.Errorf("invalid write record type: %d", record.Type)
 	}
 

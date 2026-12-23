@@ -10,6 +10,7 @@ type Write struct {
 	RowKey string
 	Column string
 	Value  []byte
+	Delete bool
 }
 
 type ackCommitTarget struct {
@@ -54,6 +55,15 @@ func (tx *Transaction) Set(rowKey, column string, value []byte) {
 		RowKey: rowKey,
 		Column: column,
 		Value:  append([]byte(nil), value...),
+	})
+}
+
+// Delete stages a transactional tombstone for (rowKey, column).
+func (tx *Transaction) Delete(rowKey, column string) {
+	tx.writes = append(tx.writes, Write{
+		RowKey: rowKey,
+		Column: column,
+		Delete: true,
 	})
 }
 
