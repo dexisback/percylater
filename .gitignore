@@ -2,6 +2,7 @@ bench-data/*
 bench-data
 data/*
 data
+index-data*
 Percolator_Incremental_Indexing_Demo_Prompt.md
 Percolator_Observer_Notification_Prompt.md
 history.md
