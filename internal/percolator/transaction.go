@@ -36,6 +36,14 @@ func (c *Client) Begin() *Transaction {
 	}
 }
 
+func (tx *Transaction) StartTS() uint64 {
+	return tx.startTS
+}
+
+func (tx *Transaction) CommitTS() uint64 {
+	return tx.commitTS
+}
+
 func (c *Client) beginObserverTx(observerChain []string) *Transaction {
 	return &Transaction{
 		client:        c,
