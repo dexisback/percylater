@@ -56,6 +56,7 @@ func OpenClient(cfg config.Config) (*Client, error) {
 		if err != nil {
 			return nil, fmt.Errorf("open storage: %w", err)
 		}
+		store.SetWALSync(!cfg.DisableWALSync)
 	}
 
 	ts := store.MaxTimestamp()
@@ -67,6 +68,14 @@ func OpenClient(cfg config.Config) (*Client, error) {
 func (c *Client) Close() error {
 	c.stopWorkers()
 	return c.store.Close()
+}
+
+func (c *Client) SyncWAL() error {
+	return c.store.SyncWAL()
+}
+
+func (c *Client) ScanRowPrefix(rowPrefix, colPrefix string) []storage.CellVersion {
+	return c.store.ScanRowPrefix(rowPrefix, colPrefix)
 }
 
 func (c *Client) signalWorkers() {

@@ -16,6 +16,9 @@ type Config struct {
 	// Observer worker polling
 	ObserverPollInterval time.Duration
 	ObserverWorkers      int
+
+	// WAL sync behavior (default false = fsync every WAL append)
+	DisableWALSync bool
 }
 
 func DefaultConfig() Config {

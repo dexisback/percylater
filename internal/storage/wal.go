@@ -32,8 +32,9 @@ type WALRecord struct {
 }
 
 type WAL struct {
-	mu   sync.Mutex
-	file *os.File
+	mu           sync.Mutex
+	file         *os.File
+	syncOnAppend bool
 }
 
 // openwal opens or creates the wal file:
@@ -47,7 +48,24 @@ func OpenWAL(path string) (*WAL, error) {
 		return nil, fmt.Errorf("open WAL: %w", err)
 	}
 
-	return &WAL{file: file}, nil
+	return &WAL{file: file, syncOnAppend: true}, nil
+}
+
+// SetSync controls whether Append calls file.Sync() on every record.
+func (w *WAL) SetSync(enabled bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.syncOnAppend = enabled
+}
+
+// Sync flushes buffered WAL writes to disk.
+func (w *WAL) Sync() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return nil
+	}
+	return w.file.Sync()
 }
 
 // Append persists one complete row operation before returning
@@ -91,8 +109,10 @@ func (w *WAL) Append(record WALRecord) error {
 		return w.rollbackAppend(start, err)
 	}
 
-	if err := w.file.Sync(); err != nil {
-		return w.rollbackAppend(start, err)
+	if w.syncOnAppend {
+		if err := w.file.Sync(); err != nil {
+			return w.rollbackAppend(start, err)
+		}
 	}
 
 	return nil

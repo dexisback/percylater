@@ -251,21 +251,29 @@ func (s *Store) MaxTimestamp() uint64 {
 // ScanColumnPrefix returns the latest version of every cell whose column starts
 // with prefix, sorted deterministically by (RowKey, Column).
 func (s *Store) ScanColumnPrefix(prefix string) []CellVersion {
+	return s.ScanRowPrefix("", prefix)
+}
+
+// ScanRowPrefix returns the latest version of every cell whose rowKey starts with
+// rowPrefix and whose column starts with colPrefix, sorted deterministically.
+func (s *Store) ScanRowPrefix(rowPrefix, colPrefix string) []CellVersion {
 	type rowRef struct {
 		key string
 		row *Row
 	}
 
 	s.mu.RLock()
-	refs := make([]rowRef, 0, len(s.rows))
+	refs := make([]rowRef, 0)
 	for key, row := range s.rows {
-		refs = append(refs, rowRef{key: key, row: row})
+		if rowPrefix == "" || strings.HasPrefix(key, rowPrefix) {
+			refs = append(refs, rowRef{key: key, row: row})
+		}
 	}
 	s.mu.RUnlock()
 
 	var results []CellVersion
 	for _, ref := range refs {
-		results = ref.row.collectColumnPrefix(ref.key, prefix, results)
+		results = ref.row.collectColumnPrefix(ref.key, colPrefix, results)
 	}
 
 	slices.SortFunc(results, func(a, b CellVersion) int {
@@ -276,4 +284,17 @@ func (s *Store) ScanColumnPrefix(prefix string) []CellVersion {
 	})
 
 	return results
+}
+
+func (s *Store) SetWALSync(enabled bool) {
+	if s.wal != nil {
+		s.wal.SetSync(enabled)
+	}
+}
+
+func (s *Store) SyncWAL() error {
+	if s.wal != nil {
+		return s.wal.Sync()
+	}
+	return nil
 }
