@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/dexisback/percylater/internal/storage"
 )
 
 const (
@@ -226,4 +228,73 @@ func (c *Client) matchingObservers(rowKey, column string, skipChain []string) []
 		matched = append(matched, spec)
 	}
 	return matched
+}
+
+// buildCommitMutations builds the write: record plus any durable notify: mutations
+// that must be persisted atomically in the same single-row operation.
+func (c *Client) buildCommitMutations(
+	rowKey, column string,
+	startTS, commitTS uint64,
+	observerChain []string,
+) ([]storage.Mutation, error) {
+	writeValue := (WriteRecord{
+		Type:    WritePut,
+		StartTS: startTS,
+	}).Encode()
+
+	mutations := []storage.Mutation{
+		{
+			Column:    writeColumn(column),
+			Timestamp: commitTS,
+			Value:     writeValue,
+		},
+	}
+
+	if isReservedColumn(column) {
+		return mutations, nil
+	}
+
+	matched := c.matchingObservers(rowKey, column, observerChain)
+	if len(matched) == 0 {
+		return mutations, nil
+	}
+
+	metaBytes, err := (notificationMeta{Chain: observerChain}).encode()
+	if err != nil {
+		return nil, err
+	}
+
+	for _, obs := range matched {
+		mutations = append(mutations, storage.Mutation{
+			Column:    notifyColumn(obs.ID, column),
+			Timestamp: commitTS,
+			Value:     metaBytes,
+		})
+	}
+
+	return mutations, nil
+}
+
+// acknowledgedNotifyRefs returns version refs for pending notifications already covered
+// by an observer snapshot at or before processedUpTo.
+func (c *Client) acknowledgedNotifyRefs(
+	observerID, rowKey, watchedColumn string,
+	processedUpTo uint64,
+) []storage.VersionRef {
+	notifyCol := notifyColumn(observerID, watchedColumn)
+	versions := c.store.Versions(rowKey, notifyCol)
+	if len(versions) == 0 {
+		return nil
+	}
+
+	var refs []storage.VersionRef
+	for _, v := range versions {
+		if v.Timestamp <= processedUpTo {
+			refs = append(refs, storage.VersionRef{
+				Column:    notifyCol,
+				Timestamp: v.Timestamp,
+			})
+		}
+	}
+	return refs
 }

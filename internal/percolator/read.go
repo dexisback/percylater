@@ -160,27 +160,32 @@ func (tx *Transaction) resolveLock(rowKey, column string, lockVersion storage.Ve
 
 	// The primary's commit timestamp is the commit timestamp for every cell.
 	commitTS := primaryCommit.Timestamp
-	writeValue := (WriteRecord{
-		Type:    WritePut,
-		StartTS: lock.StartTS,
-	}).Encode()
+	mutations, err := tx.client.buildCommitMutations(
+		rowKey,
+		column,
+		lock.StartTS,
+		commitTS,
+		lock.ObserverChain,
+	)
+	if err != nil {
+		return fmt.Errorf("build secondary commit mutations: %w", err)
+	}
+
+	deletions := []storage.VersionRef{
+		{
+			Column:    lockColumn(column),
+			Timestamp: lock.StartTS,
+		},
+	}
+	if obsID, watchedCol, ok := parseAckColumn(column); ok {
+		deletions = append(deletions, tx.client.acknowledgedNotifyRefs(obsID, rowKey, watchedCol, lock.StartTS)...)
+	}
 
 	// finish committing this secondary and remove its lock atomically
 	err = tx.client.store.ApplyMutationsAndDeleteIf(
 		rowKey,
-		[]storage.Mutation{
-			{
-				Column:    writeColumn(column),
-				Timestamp: commitTS,
-				Value:     writeValue,
-			},
-		},
-		[]storage.VersionRef{
-			{
-				Column:    lockColumn(column),
-				Timestamp: lock.StartTS,
-			},
-		},
+		mutations,
+		deletions,
 		verifySecondaryLock,
 	)
 	if err != nil {

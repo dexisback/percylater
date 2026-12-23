@@ -25,25 +25,36 @@ func (tx *Transaction) commitPrimary() error {
 
 	commitTS := tx.client.oracle.Next() //allocate a fresh timestamp for this commit
 
-	// writeValue := make([]byte, 8) //the write record stores the fresh timestamp for this commit
-	// binary.BigEndian.PutUint64(writeValue, tx.startTS)
-	writeValue := (WriteRecord{Type: WritePut, StartTS: tx.startTS}).Encode()
-
-	err := tx.client.store.ApplyMutationsAndDeleteIf(
+	mutations, err := tx.client.buildCommitMutations(
 		primary.RowKey,
-		[]storage.Mutation{ //inserting a new entry into the write: column
-			{
-				Column:    writeColumn(primary.Column),
-				Timestamp: commitTS,
-				Value:     writeValue,
-			},
+		primary.Column,
+		tx.startTS,
+		commitTS,
+		tx.observerChain,
+	)
+	if err != nil {
+		return fmt.Errorf("primary commit failed: %w", err)
+	}
+
+	deletions := []storage.VersionRef{ //deleting the specific lock version created during prewrite
+		{
+			Column:    lockColumn(primary.Column),
+			Timestamp: tx.startTS,
 		},
-		[]storage.VersionRef{ //this is what we're deleting (deleting the primary lock created during prewrite). note that we're deleting a specific version of the lock, not the entire column
-			{
-				Column:    lockColumn(primary.Column),
-				Timestamp: tx.startTS,
-			},
-		},
+	}
+	if tx.ack != nil && primary.RowKey == tx.ack.RowKey && primary.Column == tx.ack.AckColumn {
+		deletions = append(deletions, tx.client.acknowledgedNotifyRefs(
+			tx.ack.ObserverID,
+			tx.ack.RowKey,
+			tx.ack.WatchedColumn,
+			tx.startTS,
+		)...)
+	}
+
+	err = tx.client.store.ApplyMutationsAndDeleteIf(
+		primary.RowKey,
+		mutations,
+		deletions,
 		func(read func(string, uint64) (storage.Version, bool)) error { //"before commiting, check that the primary lock still exists, if not, abort"
 			lockVersion, exists := read(
 				lockColumn(primary.Column),
@@ -88,23 +99,23 @@ func (tx *Transaction) commitPrimary() error {
 
 func (tx *Transaction) commitSecondaries() error {
 	primary := tx.writes[0]
+	primaryID := primary.RowKey + "\x00" + primary.Column
 
 	for _, write := range tx.writes[1:] {
-		// writeValue := make([]byte, 8)
-		// binary.BigEndian.PutUint64(writeValue, tx.startTS)
-		writeValue := (WriteRecord{
-			Type:    WritePut,
-			StartTS: tx.startTS,
-		}).Encode()
-		err := tx.client.store.ApplyMutationsAndDeleteIf(
+		mutations, err := tx.client.buildCommitMutations(
 			write.RowKey,
-			[]storage.Mutation{
-				{
-					Column:    writeColumn(write.Column),
-					Timestamp: tx.commitTS,
-					Value:     writeValue,
-				},
-			},
+			write.Column,
+			tx.startTS,
+			tx.commitTS,
+			tx.observerChain,
+		)
+		if err != nil {
+			return fmt.Errorf("commit secondary %s/%s: %w", write.RowKey, write.Column, err)
+		}
+
+		err = tx.client.store.ApplyMutationsAndDeleteIf(
+			write.RowKey,
+			mutations,
 			[]storage.VersionRef{
 				{
 					Column:    lockColumn(write.Column),
@@ -126,7 +137,6 @@ func (tx *Transaction) commitSecondaries() error {
 					return fmt.Errorf("decode secondary lock: %w", err)
 				}
 
-				primaryID := primary.RowKey + "\x00" + primary.Column
 				if lock.StartTS != tx.startTS || lock.Primary != primaryID {
 					return fmt.Errorf("secondary lock does not belong to this transaction")
 				}

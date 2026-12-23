@@ -21,8 +21,9 @@ const (
 )
 
 type Lock struct {
-	Primary string `json:"primary"`
-	StartTS uint64 `json:"start_ts"`
+	Primary       string   `json:"primary"`
+	StartTS       uint64   `json:"start_ts"`
+	ObserverChain []string `json:"observer_chain,omitempty"`
 }
 
 func (l Lock) Encode() ([]byte, error) {
@@ -62,17 +63,29 @@ func (tx *Transaction) prewrite() error {
 	//the first write is the transaction's primary cell
 	primary := tx.writes[0].RowKey + "\x00" + tx.writes[0].Column
 
-	for _, write := range tx.writes {
+	for i, write := range tx.writes {
+		isInternalAck := i == 0 && tx.ack != nil && write.RowKey == tx.ack.RowKey && write.Column == tx.ack.AckColumn
+		if !isInternalAck && isReservedColumn(write.Column) {
+			err := fmt.Errorf("cannot write to reserved column %q", write.Column)
+			if i > 0 {
+				if rollbackErr := tx.rollback(); rollbackErr != nil {
+					return fmt.Errorf("%w (rollback also failed: %v)", err, rollbackErr)
+				}
+			}
+			return err
+		}
+
 		lockValue, err := (Lock{
-			Primary: primary,
-			StartTS: tx.startTS,
+			Primary:       primary,
+			StartTS:       tx.startTS,
+			ObserverChain: tx.observerChain,
 		}).Encode()
 		if err != nil {
-			// tx.rollback()
-			// return err
-			rollbacErr := tx.rollback() //now returns an error
-			if rollbacErr != nil {
-				return fmt.Errorf("encode lock: %w, (rollback also failed: %w ) ", err, rollbacErr)
+			if i > 0 {
+				rollbacErr := tx.rollback()
+				if rollbacErr != nil {
+					return fmt.Errorf("encode lock: %w, (rollback also failed: %w ) ", err, rollbacErr)
+				}
 			}
 			return err
 		}
@@ -119,13 +132,13 @@ func (tx *Transaction) prewrite() error {
 		)
 
 		if err != nil {
-			rollbackErr := tx.rollback()
-			if rollbackErr != nil {
-				return fmt.Errorf("prewrite failed: %w (rollback also failed: %v)", err, rollbackErr)
+			if i > 0 {
+				rollbackErr := tx.rollback()
+				if rollbackErr != nil {
+					return fmt.Errorf("prewrite failed: %w (rollback also failed: %v)", err, rollbackErr)
+				}
 			}
 			return fmt.Errorf("prewrite failed: %w", err)
-			// tx.rollback()
-			// return fmt.Errorf("prewrite failed: %w", err)
 		}
 	}
 

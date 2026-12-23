@@ -12,17 +12,34 @@ type Write struct {
 	Value  []byte
 }
 
+type ackCommitTarget struct {
+	ObserverID    string
+	RowKey        string
+	WatchedColumn string
+	AckColumn     string
+}
+
 type Transaction struct {
-	client   *Client
-	startTS  uint64
-	commitTS uint64
-	writes   []Write
+	client        *Client
+	startTS       uint64
+	commitTS      uint64
+	writes        []Write
+	observerChain []string
+	ack           *ackCommitTarget
 }
 
 func (c *Client) Begin() *Transaction {
 	return &Transaction{
 		client:  c,
 		startTS: c.oracle.Next(),
+	}
+}
+
+func (c *Client) beginObserverTx(observerChain []string) *Transaction {
+	return &Transaction{
+		client:        c,
+		startTS:       c.oracle.Next(),
+		observerChain: append([]string(nil), observerChain...),
 	}
 }
 
@@ -38,4 +55,23 @@ func (tx *Transaction) Set(rowKey, column string, value []byte) {
 		Column: column,
 		Value:  append([]byte(nil), value...),
 	})
+}
+
+// setAck prepends the transactional acknowledgment write as tx.writes[0] (the primary cell)
+// so competing observer workers immediately contend on the ack cell before touching outputs.
+func (tx *Transaction) setAck(observerID, rowKey, watchedColumn string, value []byte) {
+	ackCol := ackColumn(observerID, watchedColumn)
+	ackWrite := Write{
+		RowKey: rowKey,
+		Column: ackCol,
+		Value:  append([]byte(nil), value...),
+	}
+
+	tx.writes = append([]Write{ackWrite}, tx.writes...)
+	tx.ack = &ackCommitTarget{
+		ObserverID:    observerID,
+		RowKey:        rowKey,
+		WatchedColumn: watchedColumn,
+		AckColumn:     ackCol,
+	}
 }
