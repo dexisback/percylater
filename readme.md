@@ -18,26 +18,28 @@ The project is split into three core packages plus configuration, CLI entrypoint
 
 | Path | Responsibility |
 | :--- | :--- |
-| `internal/config/config.go` | Central `Config` (`DataDir`, `LockWaitTimeout`, `LockRetryInterval`, `CleanupInterval`) with `DefaultConfig()` and `TestConfig()`. |
+| `internal/config/config.go` | Central `Config` (`DataDir`, `LockWaitTimeout`, `LockRetryInterval`, `CleanupInterval`, `ObserverPollInterval`, `ObserverWorkers`, `DisableWALSync`) with `DefaultConfig()` and `TestConfig()`. |
 | `internal/oracle/oracle.go` | Mutex-guarded monotonic `uint64` timestamp allocator (`Oracle.Next()`). |
 | `internal/storage/mvcc.go` | `Version` struct (`Timestamp uint64`, `Value []byte`). |
-| `internal/storage/row.go` | Per-row `sync.RWMutex`, MVCC descending-timestamp storage, conditional atomic primitives, and `maxTimestamp()`. |
-| `internal/storage/store.go` | `Store` row map (`Store.mu`), WAL `persistFunc` wiring, `MaxTimestamp()`, and `Versions()`. |
-| `internal/storage/wal.go` | Binary-framed, CRC32-verified write-ahead log (`OpenWAL`, `Append`, `Replay`, `truncateTail`, `Close`). |
+| `internal/storage/row.go` | Per-row `sync.RWMutex`, MVCC descending-timestamp storage, conditional atomic primitives, `collectColumnPrefix()`, and `maxTimestamp()`. |
+| `internal/storage/store.go` | `Store` row map (`Store.mu`), WAL `persistFunc` wiring, `MaxTimestamp()`, `Versions()`, `ScanColumnPrefix()`, `ScanRowPrefix()`, and `SyncWAL()`. |
+| `internal/storage/wal.go` | Binary-framed, CRC32-verified write-ahead log (`OpenWAL`, `Append`, `Replay`, `truncateTail`, `SetSync`, `Sync`, `Close`). |
 | `internal/storage/recovery.go` | `OpenStore()` startup WAL replay (`applyWALRecord`) and `Store.Close()`. |
-| `internal/percolator/client.go` | `Client` lifecycle (`NewClient`, `OpenClient` with storage recovery and oracle re-seeding, `Close`). |
-| `internal/percolator/transaction.go` | `Transaction`, `Write`, `Begin()`, and `Set()`. |
-| `internal/percolator/prewrite.go` | `Lock` JSON codec, column prefixes (`data:`, `lock:`, `write:`), and phase-1 `prewrite()`. |
-| `internal/percolator/write_record.go` | 9-byte `WriteRecord` codec distinguishing `WritePut` from `WriteRollback`. |
-| `internal/percolator/commit.go` | Phase-2 `commitPrimary()`, `commitSecondaries()`, and `Commit()`. |
-| `internal/percolator/read.go` | Snapshot `Read()`, `resolveLock()`, and backoff retry loop `resolveLockWithWait()`. |
+| `internal/percolator/client.go` | `Client` lifecycle (`NewClient`, `OpenClient` with storage recovery and oracle re-seeding, `Close`), observer registry, and worker wake signaling. |
+| `internal/percolator/transaction.go` | `Transaction`, `Write`, `Begin()`, `Set()`, `Delete()`, `StartTS()`, and `CommitTS()`. |
+| `internal/percolator/prewrite.go` | `Lock` JSON codec (`Primary`, `StartTS`, `Delete`, `ObserverChain`), column prefixes, reserved-column protection, and phase-1 `prewrite()`. |
+| `internal/percolator/write_record.go` | 9-byte `WriteRecord` codec distinguishing `WritePut`, `WriteRollback`, and `WriteDelete`. |
+| `internal/percolator/commit.go` | Phase-2 `commitPrimary()`, `commitSecondaries()`, `Commit()`, atomic `notify:` emission, and atomic `ack:` pruning. |
+| `internal/percolator/read.go` | Snapshot `Read()` (respecting `WriteDelete` tombstones), `resolveLock()`, `tryResolveCellLock()`, and backoff retry loop `resolveLockWithWait()`. |
 | `internal/percolator/cleanup.go` | `rollback()` writing primary `WriteRollback` markers and deleting provisional data and locks. |
-| `cmd/percolator/main.go` | Long-running server entrypoint (`OpenClient` + graceful signal shutdown). |
+| `internal/percolator/observer.go` | Observer registration (`RegisterObserver`, `UnregisterObserver`, `Observers`), `notify:`/`ack:` codecs, cycle-suppression chain helpers, and commit mutation builders. |
+| `internal/percolator/worker.go` | Pending notification discovery (`ProcessPendingOnce`, `RunUntilIdle`, `StartWorkers`), watched-lock recovery, competing-worker execution, and retries. |
+| `internal/indexer/` | Incremental indexing demo application (`corpus.go`, `seed.go`, `rebuild.go`, `updater.go`): deterministic corpus/tokenizer, seeding, full rebuild baseline, verifier, and observer updater. |
+| `cmd/percolator/` | Node server entrypoint (`serve`/no-args) plus incremental indexing demo subcommands (`seed`, `update`, `rebuild`, `verify`). |
 | `cmd/bench/main.go` | Sequential single-key transaction benchmark CLI (`-n`, `-data-dir`). |
-| `tests/transaction_test.go` | Public API transaction integration tests. |
-| `tests/crash_test.go` | Subprocess-based crash recovery integration tests. |
+| `tests/` | Public API transaction (`transaction_test.go`), subprocess crash recovery (`crash_test.go`), observer concurrency/recovery (`observer_test.go`), and incremental indexing (`indexer_test.go`) tests. |
 
-Stub files currently containing only package declarations or test outlines: `internal/percolator/observer.go`, `internal/percolator/recovery.go`, `internal/percolator/worker.go`, and `tests/bank_test.go`.
+Stub files currently containing only package declarations or test outlines: `internal/percolator/recovery.go` and `tests/bank_test.go`.
 
 ### Storage primitives (`internal/storage`)
 
@@ -86,6 +88,7 @@ To distinguish committed writes from aborted transactions, `write:<col>` stores 
 +-------------------+----------------------------------+
   1 = WritePut        Timestamp of data:<col> version
   2 = WriteRollback
+  3 = WriteDelete     Tombstone shadowing older versions
 ```
 
 `tx.rollback()` atomically verifies `tx` still owns `lock:<primary>` (via `ApplyMutationsAndDeleteIf`), writes `WriteRollback` at `tx.startTS`, deletes `data:<primary>` and `lock:<primary>`, and then deletes `data:` and `lock:` across `tx.writes[1:]`. If `WritePut` already exists for `tx.startTS` on the primary, `rollback()` refuses to roll back and returns an error.
@@ -131,8 +134,8 @@ Each mutation or deletion batch persists to `<DataDir>/wal.log` as a framed reco
 | Timestamp Oracle | Dedicated TSO allocating timestamp batches persisted to Chubby. | In-memory mutex counter (`oracle.Oracle`) re-seeded from `Store.MaxTimestamp()` on `OpenClient`. |
 | Lock metadata and TTL | Includes Chubby-backed worker liveness / wall-clock lease to expire dead locks. | `Lock` stores only `Primary` and `StartTS`; no TTL or lease tracking yet. |
 | Write column value | Encodes write type and `start_ts` in Bigtable column values. | Fixed 9-byte binary `WriteRecord` (`1B type + 8B BigEndian StartTS`). |
-| Secondary lock cleanup | Background worker scans and cleans abandoned locks; writers and readers both resolve locks. | Readers lazily resolve committed/rolled-back locks in `Read()`; no background worker or write-path resolution yet. |
-| Observers | Incremental notification triggers bound to column updates. | `observer.go` is currently a stub. |
+| Secondary lock cleanup | Background worker scans and cleans abandoned locks; writers and readers both resolve locks. | Readers lazily resolve committed/rolled-back locks in `Read()`; observer workers non-blockingly resolve locks on watched/`ack:` cells via `tryResolveCellLock()`. |
+| Observers | Incremental notification triggers bound to column updates (`notify` + `ack:<observer>`). | Single-node observer registry (`observer.go`), atomic commit-time `notify:<obsID>\x00<col>` emission, transactional `ack:<obsID>\x00<col>`, worker scanner (`worker.go`), and causal-chain cycle breaking. |
 
 ## Guarantees
 
@@ -144,14 +147,56 @@ Verified by unit and subprocess integration tests in `internal/` and `tests/`:
 - Lazy secondary completion and rollback cleanup: if a client crashes after `commitPrimary()` (before `commitSecondaries()`) or after writing a primary `WriteRollback` marker, `Read()` on a secondary cell resolves the lock from the primary's write record and persists the resolution to the WAL.
 - Crash durability and monotonic timestamps: committed writes and lazily resolved secondary commits survive abrupt process exit (`os.Exit(0)` without `Close()`), and restarted `OpenClient` instances resume timestamps above `Store.MaxTimestamp()`.
 
+## Observers & notifications (§4.4)
+
+Applications register observers via `client.RegisterObserver(ObserverSpec{ID, Column, RowKey|RowPrefix, Handler})`.
+
+- **Atomic source notifications:** `commitPrimary()`, `commitSecondaries()`, and `resolveLock()` emit `notify:<obsID>\x00<col>` at `commitTS` inside the exact same single-row `ApplyMutationsAndDeleteIf` operation that persists `write:<col>`. Aborted source commits never emit notifications.
+- **Separate observer transactions & acks:** `worker.go` (`ProcessPendingOnce`, `RunUntilIdle`, `StartWorkers`) runs each handler in a separate Percolator transaction (`beginObserverTx`). Before committing, it prepends `ack:<obsID>\x00<col>` (storing `ProcessedUpTo = tx.StartTS()`) as the primary cell (`tx.writes[0]`). Output cells and `ack:` commit atomically; committing `ack:` atomically prunes only `notify:` versions `<= tx.StartTS()`, leaving concurrent newer source writes (`> tx.StartTS()`) pending.
+- **Competing workers & coalescing:** Multiple source updates before processing coalesce to the latest `notify:` version, and competing workers racing on the same cell collide on `lock:ack:...` or `write:ack:...` via existing MVCC conflict detection—only one commits.
+- **Cycle prevention:** Internal columns (`data:`, `lock:`, `write:`, `notify:`, `ack:`) reject user writes and never emit notifications. Causal observer chains (`Lock.ObserverChain` / `notificationMeta.Chain`) suppress re-notifying any observer already in the active chain, stopping direct and multi-hop cycles cleanly while permitting DAG pipelines.
+
+## Incremental indexing demo (`internal/indexer`)
+
+A reproducible application demonstrating incremental computation on top of Percolator observers and tombstones (`tx.Delete` / `WriteDelete`):
+
+- **Row/column mapping:**
+  - Document `id` -> row `doc:<id>` with column `doc` (JSON `{id, title, content}`, watched by `doc_indexer`) and column `indexed_terms` (sorted token list updated transactionally by the observer).
+  - Inverted index `(term, docID)` -> row `idx:<namespace>:<term>`, column `<docID>`, value `"1"`. New postings use `tx.Set`; obsolete postings are deleted via `tx.Delete` tombstones. Incremental state uses namespace `inc`; full rebuild baseline uses `rebuild` in an isolated directory.
+- **CLI subcommands (`cmd/percolator`):**
+
+```bash
+# 1. Seed 100,000 deterministic documents and initial inverted index
+go run ./cmd/percolator seed -data-dir ./index-data -docs 100000 -seed 42 -clean
+
+# 2. Modify 100 documents and run observers incrementally (updates only affected postings)
+go run ./cmd/percolator update -data-dir ./index-data -updates 100 -seed 42
+
+# 3. Run isolated full-rebuild baseline on the current corpus
+go run ./cmd/percolator rebuild -data-dir ./index-data -rebuild-dir ./index-data-rebuild
+
+# 4. Independently recompute expected index and fail non-zero on any mismatch
+go run ./cmd/percolator verify -data-dir ./index-data
+```
+
+Measured run on Linux (`amd64`, Go `1.27.1`, 12th Gen Intel Core i7-1255U, `-wal-sync=false` with explicit final `fsync`; `seed=42`, `docs=100000`, `updates=100`):
+
+| Step | Work performed | Duration | Verification |
+| :--- | :--- | :--- | :--- |
+| `seed` | 100,000 docs, 2,001 terms, 1,094,156 postings | 12.58s | — |
+| `update` | 100 changed docs, 100 observer executions, +1,079 / -1,073 postings | 607.94ms | — |
+| `rebuild` | 100,000 docs read, 2,002 terms, 1,094,162 postings written | 10.61s | — |
+| `verify` | 100,000 docs checked independently | — | PASS (0 missing, 0 extra) |
+
+With `-wal-sync=true` (calling `file.Sync()` on every WAL append at ~7.9ms per `fsync`), per-operation latencies scale directly with disk sync count; `seed`, `update`, and `rebuild` all support `-wal-sync` so comparisons can run under identical WAL durability settings.
+
 ## Limitations
 
-- `internal/percolator/recovery.go` and `internal/percolator/worker.go` are stubs (`config.CleanupInterval` is unused), and `Lock` carries no lease timestamp or TTL. A crash after `prewrite()` and before `commitPrimary()` leaves unresolved locks blocking reads and writes until cleaned up externally.
+- `internal/percolator/recovery.go` is still a stub (`config.CleanupInterval` is unused), and `Lock` carries no lease timestamp or TTL. A crash after `prewrite()` and before `commitPrimary()` leaves unresolved locks blocking reads and writes until cleaned up externally.
 - `prewrite()` rejects any existing lock instead of calling `resolveLock()` on stale locks left behind by already-committed transactions.
-- When `prewrite()` fails on its primary cell because another transaction holds the lock, `tx.rollback()` returns `"primary lock is not owned by transaction ..."` instead of treating unacquired primary locks as a no-op; `rollback()` also discards errors returned by `Store.DeleteVersions` on secondary rows.
 - `Commit()` is not idempotent across retries: calling it again after a partial `commitSecondaries()` failure will fail `prewrite()` on already-committed or locked cells.
 - `Store.Put`, `Store.ApplyMutations`, `Store.ApplyMutationsIf`, and `Store.ApplyMutationsAndDeleteIf` call `s.getRow()` before `Row` validates empty columns or conflicting timestamps, leaving an empty `*Row` in `Store.rows` if validation fails.
-- Incremental observers (`observer.go`), the bank transfer integration test (`tests/bank_test.go`), WAL compaction/checkpointing, and multi-node RPC/sharding are not implemented.
+- The bank transfer integration test (`tests/bank_test.go`), WAL compaction/checkpointing, and multi-node RPC/sharding are not implemented.
 
 ## Benchmarks
 

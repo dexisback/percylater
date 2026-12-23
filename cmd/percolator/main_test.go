@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/dexisback/percylater/internal/config"
+	"github.com/dexisback/percylater/internal/indexer"
+	"github.com/dexisback/percylater/internal/percolator"
 )
 
 func TestCLISeedUpdateRebuildVerify(t *testing.T) {
@@ -50,5 +54,27 @@ func TestCLISeedUpdateRebuildVerify(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Index verification: PASS") {
 		t.Fatalf("unexpected verify output:\n%s", out.String())
+	}
+
+	// Inject a stale posting and verify that 'verify' returns an error (non-zero CLI exit).
+	cfg := config.TestConfig()
+	cfg.DataDir = dir
+	c, err := percolator.OpenClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := c.Begin()
+	tx.Set(indexer.IndexRowKey(indexer.IncrementalNamespace, "staleword"), "000000", []byte("1"))
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"verify", "-data-dir", dir}, &out, &errBuf); err == nil {
+		t.Fatalf("expected verify to fail on mismatched index; stdout=%s", out.String())
 	}
 }
