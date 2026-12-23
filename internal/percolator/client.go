@@ -3,6 +3,7 @@
 package percolator
 
 import (
+	"context"
 	"fmt"
 	"sync"
 
@@ -19,6 +20,12 @@ type Client struct {
 	obsMu         sync.RWMutex
 	observers     map[string]ObserverSpec
 	observerOrder []string
+
+	notifyWake chan struct{}
+
+	workerMu   sync.Mutex
+	workerStop context.CancelFunc
+	workerWG   sync.WaitGroup
 }
 
 func NewClient(store *storage.Store, oracle *oracle.Oracle, configs ...config.Config) *Client {
@@ -28,10 +35,11 @@ func NewClient(store *storage.Store, oracle *oracle.Oracle, configs ...config.Co
 	}
 
 	return &Client{
-		store:     store,
-		oracle:    oracle,
-		config:    cfg,
-		observers: make(map[string]ObserverSpec),
+		store:      store,
+		oracle:     oracle,
+		config:     cfg,
+		observers:  make(map[string]ObserverSpec),
+		notifyWake: make(chan struct{}, 1),
 	}
 }
 
@@ -57,5 +65,16 @@ func OpenClient(cfg config.Config) (*Client, error) {
 }
 
 func (c *Client) Close() error {
+	c.stopWorkers()
 	return c.store.Close()
+}
+
+func (c *Client) signalWorkers() {
+	if c.notifyWake == nil {
+		return
+	}
+	select {
+	case c.notifyWake <- struct{}{}:
+	default:
+	}
 }

@@ -2,10 +2,20 @@ package percolator
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/dexisback/percylater/internal/storage"
 )
+
+var errTxConflict = errors.New("transaction conflict")
+
+type txConflictError struct {
+	msg string
+}
+
+func (e txConflictError) Error() string { return e.msg }
+func (e txConflictError) Unwrap() error { return errTxConflict }
 
 //this is where the first phase happens of 2pc
 //flow: for every cell in a transaction's write cell:
@@ -106,7 +116,7 @@ func (tx *Transaction) prewrite() error {
 			func(read func(string, uint64) (storage.Version, bool)) error {
 				// Any existing lock means another transaction owns this cell.
 				if _, exists := read(lockColumn(write.Column), ^uint64(0)); exists {
-					return fmt.Errorf("cell %s/%s is locked", write.RowKey, write.Column)
+					return txConflictError{msg: fmt.Sprintf("cell %s/%s is locked", write.RowKey, write.Column)}
 				}
 
 				//reject a tx whose startTS alr has a rollback marker:
@@ -124,7 +134,7 @@ func (tx *Transaction) prewrite() error {
 				// A newer committed write means this transaction has a conflict.
 				latest, exists := read(writeColumn(write.Column), ^uint64(0))
 				if exists && latest.Timestamp > tx.startTS {
-					return fmt.Errorf("write conflict on %s/%s", write.RowKey, write.Column)
+					return txConflictError{msg: fmt.Sprintf("write conflict on %s/%s", write.RowKey, write.Column)}
 				}
 
 				return nil

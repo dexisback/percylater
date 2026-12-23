@@ -241,12 +241,27 @@ func (tx *Transaction) resolveLockWithWait(rowKey, column string) error {
 
 		select {
 		case <-timer.C:
-			return fmt.Errorf(
+			return txConflictError{msg: fmt.Sprintf(
 				"timed out waiting for lock on %s/%s",
 				rowKey,
 				column,
-			)
+			)}
 		case <-ticker.C:
 		}
 	}
+}
+
+// tryResolveCellLock attempts one non-blocking lock resolution on (rowKey, column).
+// Unresolved active locks are skipped without waiting.
+func (c *Client) tryResolveCellLock(rowKey, column string) error {
+	lockVersion, locked := c.store.Read(rowKey, lockColumn(column), ^uint64(0))
+	if !locked {
+		return nil
+	}
+	tx := c.Begin()
+	err := tx.resolveLock(rowKey, column, lockVersion)
+	if errors.Is(err, errLockUnresolved) {
+		return nil
+	}
+	return err
 }

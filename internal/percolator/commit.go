@@ -180,8 +180,10 @@ func (tx *Transaction) Commit() error {
 	}
 	//phase 2b: commit the remaining cells. never rollback after the primary has commited
 	if err := tx.commitSecondaries(); err != nil {
+		tx.client.signalWorkers()
 		return fmt.Errorf("secondary commit failed: %w", err)
 	}
+	tx.client.signalWorkers()
 	return nil
 }
 

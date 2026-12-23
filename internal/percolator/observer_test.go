@@ -1,7 +1,11 @@
 package percolator
 
 import (
+	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dexisback/percylater/internal/config"
 	"github.com/dexisback/percylater/internal/storage"
@@ -389,5 +393,212 @@ func TestUserCannotWriteReservedColumns(t *testing.T) {
 		if err := tx.Commit(); err == nil {
 			t.Errorf("expected Commit writing reserved column %q to fail", reserved)
 		}
+	}
+}
+
+func TestWorkerProcessesAndAcknowledgesAtomically(t *testing.T) {
+	client := newTestClient()
+	var runs atomic.Int32
+	var sourceCommitTS uint64
+	var obsStartTS uint64
+
+	if err := client.RegisterObserver(ObserverSpec{
+		ID:     "mirror",
+		Column: "raw",
+		Handler: func(tx *Transaction, note Notification) error {
+			runs.Add(1)
+			obsStartTS = tx.startTS
+
+			val, ok, err := tx.Read(note.RowKey, note.Column)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errors.New("expected watched cell to exist")
+			}
+
+			tx.Set("derived:"+note.RowKey, "upper", []byte("PROCESSED:"+string(val)))
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tx := client.Begin()
+	tx.Set("item1", "raw", []byte("alpha"))
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	sourceCommitTS = tx.commitTS
+
+	report, err := client.RunUntilIdle(context.Background())
+	if err != nil {
+		t.Fatalf("RunUntilIdle failed: %v", err)
+	}
+	if report.Processed != 1 || report.Failed != 0 || runs.Load() != 1 {
+		t.Fatalf("unexpected report/runs: report=%+v runs=%d", report, runs.Load())
+	}
+	if obsStartTS <= sourceCommitTS {
+		t.Fatalf("expected observer tx startTS (%d) > source commitTS (%d)", obsStartTS, sourceCommitTS)
+	}
+
+	// Derived cell and ack must both exist via snapshot reads.
+	verifyTx := client.Begin()
+	derived, ok, err := verifyTx.Read("derived:item1", "upper")
+	if err != nil || !ok || string(derived) != "PROCESSED:alpha" {
+		t.Fatalf("derived read = (%q, %v, %v)", derived, ok, err)
+	}
+
+	ackRaw, ok, err := verifyTx.Read("item1", ackColumn("mirror", "raw"))
+	if err != nil || !ok {
+		t.Fatalf("expected committed ack, got (%q, %v, %v)", ackRaw, ok, err)
+	}
+	ack, err := decodeAckState(ackRaw)
+	if err != nil || ack.ProcessedUpTo != obsStartTS {
+		t.Fatalf("unexpected ack state: %+v, err=%v", ack, err)
+	}
+
+	// Subsequent scan must find zero pending work and never re-run the handler.
+	report2, err := client.ProcessPendingOnce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report2.Discovered != 0 || runs.Load() != 1 {
+		t.Fatalf("expected 0 pending work on second pass, got %+v, runs=%d", report2, runs.Load())
+	}
+}
+
+func TestWorkerRetriesAfterHandlerErrorAndCommitAbort(t *testing.T) {
+	client := newTestClient()
+	var failHandler atomic.Bool
+	failHandler.Store(true)
+	var attempts atomic.Int32
+
+	if err := client.RegisterObserver(ObserverSpec{
+		ID:     "obs-retry",
+		Column: "input",
+		Handler: func(tx *Transaction, note Notification) error {
+			attempts.Add(1)
+			val, ok, err := tx.Read(note.RowKey, note.Column)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errors.New("missing input")
+			}
+			if failHandler.Load() {
+				return errors.New("transient downstream error")
+			}
+			tx.Set("out:"+note.RowKey, "result", append([]byte("ok:"), val...))
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tx := client.Begin()
+	tx.Set("k1", "input", []byte("payload"))
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempt 1: handler returns error -> ack must not advance, output must not exist.
+	report1, err := client.ProcessPendingOnce(context.Background())
+	if err == nil || report1.Failed != 1 || report1.Processed != 0 {
+		t.Fatalf("expected 1 failed attempt, got report=%+v err=%v", report1, err)
+	}
+
+	checkTx := client.Begin()
+	if _, ok, err := checkTx.Read("out:k1", "result"); err != nil || ok {
+		t.Fatalf("expected no output after handler error, got ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := checkTx.Read("k1", ackColumn("obs-retry", "input")); err != nil || ok {
+		t.Fatalf("expected no ack after handler error, got ok=%v err=%v", ok, err)
+	}
+
+	// Attempt 2: handler succeeds, but output cell has a blocking lock -> tx.Commit() aborts!
+	failHandler.Store(false)
+	if err := client.store.Put("out:k1", lockColumn("result"), 1, []byte("blocker")); err != nil {
+		t.Fatal(err)
+	}
+	report2, err := client.ProcessPendingOnce(context.Background())
+	if err != nil || report2.Conflicts != 1 || report2.Processed != 0 {
+		t.Fatalf("expected conflict on locked output cell, got report=%+v err=%v", report2, err)
+	}
+	if _, ok, err := client.Begin().Read("k1", ackColumn("obs-retry", "input")); err != nil || ok {
+		t.Fatalf("expected ack to remain uncommitted after aborted observer commit, got ok=%v err=%v", ok, err)
+	}
+
+	// Attempt 3: clear blocker and retry -> succeeds cleanly.
+	if err := client.store.DeleteVersions("out:k1", []storage.VersionRef{{Column: lockColumn("result"), Timestamp: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	report3, err := client.RunUntilIdle(context.Background())
+	if err != nil || report3.Processed != 1 {
+		t.Fatalf("expected retry to succeed, got report=%+v err=%v", report3, err)
+	}
+
+	val, ok, err := client.Begin().Read("out:k1", "result")
+	if err != nil || !ok || string(val) != "ok:payload" {
+		t.Fatalf("expected ok:payload after retry, got (%q, %v, %v)", val, ok, err)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("expected 3 total attempts, got %d", attempts.Load())
+	}
+}
+
+func TestStartWorkersBackgroundExecution(t *testing.T) {
+	cfg := config.TestConfig()
+	cfg.ObserverPollInterval = 10 * time.Millisecond
+	client := NewClient(storage.NewStore(), newTestClient().oracle, cfg)
+
+	entered := make(chan struct{}, 1)
+	if err := client.RegisterObserver(ObserverSpec{
+		ID:     "bg",
+		Column: "msg",
+		Handler: func(tx *Transaction, note Notification) error {
+			val, ok, err := tx.Read(note.RowKey, note.Column)
+			if err != nil || !ok {
+				return err
+			}
+			tx.Set("log", note.RowKey, val)
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := client.StartWorkers(context.Background())
+	defer stop()
+
+	tx := client.Begin()
+	tx.Set("row1", "msg", []byte("hello-bg"))
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background observer worker")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		val, ok, err := client.Begin().Read("log", "row1")
+		if err == nil && ok {
+			if string(val) != "hello-bg" {
+				t.Fatalf("got %q, want hello-bg", val)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for committed observer output (ok=%v err=%v)", ok, err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
