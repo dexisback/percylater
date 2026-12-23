@@ -14,6 +14,7 @@ package storage
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -296,6 +297,26 @@ func (r *Row) maxTimestamp() uint64 {
 	}
 
 	return max
+}
+
+// collectColumnPrefix appends the newest version of each column starting with prefix.
+func (r *Row) collectColumnPrefix(rowKey, prefix string, out []CellVersion) []CellVersion {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	for col, versions := range r.columns {
+		if len(versions) == 0 || !strings.HasPrefix(col, prefix) {
+			continue
+		}
+		out = append(out, CellVersion{
+			RowKey:    rowKey,
+			Column:    col,
+			Timestamp: versions[0].Timestamp,
+			Value:     slices.Clone(versions[0].Value),
+		})
+	}
+
+	return out
 }
 
 // persist is a callback that lets Row ask Store to write an operation to the WAL before modifying memory.

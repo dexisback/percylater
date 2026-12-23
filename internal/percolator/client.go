@@ -4,6 +4,7 @@ package percolator
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/dexisback/percylater/internal/config"
 	"github.com/dexisback/percylater/internal/oracle"
@@ -14,6 +15,10 @@ type Client struct {
 	store  *storage.Store
 	oracle *oracle.Oracle
 	config config.Config
+
+	obsMu         sync.RWMutex
+	observers     map[string]ObserverSpec
+	observerOrder []string
 }
 
 func NewClient(store *storage.Store, oracle *oracle.Oracle, configs ...config.Config) *Client {
@@ -23,9 +28,10 @@ func NewClient(store *storage.Store, oracle *oracle.Oracle, configs ...config.Co
 	}
 
 	return &Client{
-		store:  store,
-		oracle: oracle,
-		config: cfg,
+		store:     store,
+		oracle:    oracle,
+		config:    cfg,
+		observers: make(map[string]ObserverSpec),
 	}
 }
 

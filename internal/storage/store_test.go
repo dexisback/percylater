@@ -303,3 +303,31 @@ func TestStoreMaxTimestamp(t *testing.T) {
 		t.Fatalf("MaxTimestamp() = %d, want 150", got)
 	}
 }
+
+func TestStoreScanColumnPrefix(t *testing.T) {
+	store := NewStore()
+
+	_ = store.Put("row2", "notify:b", 20, []byte("v20"))
+	_ = store.Put("row2", "notify:b", 30, []byte("v30"))
+	_ = store.Put("row1", "notify:a", 10, []byte("v10"))
+	_ = store.Put("row1", "data:a", 15, []byte("ignore"))
+
+	got := store.ScanColumnPrefix("notify:")
+	if len(got) != 2 {
+		t.Fatalf("ScanColumnPrefix returned %d cells, want 2", len(got))
+	}
+
+	if got[0].RowKey != "row1" || got[0].Column != "notify:a" || got[0].Timestamp != 10 || string(got[0].Value) != "v10" {
+		t.Fatalf("unexpected first result: %+v", got[0])
+	}
+	if got[1].RowKey != "row2" || got[1].Column != "notify:b" || got[1].Timestamp != 30 || string(got[1].Value) != "v30" {
+		t.Fatalf("unexpected second result: %+v", got[1])
+	}
+
+	// Ensure returned value slices are cloned.
+	got[0].Value[0] = 'X'
+	again := store.ScanColumnPrefix("notify:")
+	if string(again[0].Value) != "v10" {
+		t.Fatalf("mutating scanned value affected store: got %q", again[0].Value)
+	}
+}

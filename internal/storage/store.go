@@ -5,7 +5,19 @@
 // - the lifecycle for storage instance
 package storage
 
-import "sync"
+import (
+	"slices"
+	"strings"
+	"sync"
+)
+
+// CellVersion represents the latest stored version of a matching cell.
+type CellVersion struct {
+	RowKey    string
+	Column    string
+	Timestamp uint64
+	Value     []byte
+}
 
 type Store struct {
 	mu   sync.RWMutex
@@ -235,3 +247,33 @@ func (s *Store) MaxTimestamp() uint64 {
 
 //the store contains a map of rows. each row contains multiple columns, and each column contains multiple versions
 //we need to find the highest timestamp across all rows and all columns
+
+// ScanColumnPrefix returns the latest version of every cell whose column starts
+// with prefix, sorted deterministically by (RowKey, Column).
+func (s *Store) ScanColumnPrefix(prefix string) []CellVersion {
+	type rowRef struct {
+		key string
+		row *Row
+	}
+
+	s.mu.RLock()
+	refs := make([]rowRef, 0, len(s.rows))
+	for key, row := range s.rows {
+		refs = append(refs, rowRef{key: key, row: row})
+	}
+	s.mu.RUnlock()
+
+	var results []CellVersion
+	for _, ref := range refs {
+		results = ref.row.collectColumnPrefix(ref.key, prefix, results)
+	}
+
+	slices.SortFunc(results, func(a, b CellVersion) int {
+		if c := strings.Compare(a.RowKey, b.RowKey); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Column, b.Column)
+	})
+
+	return results
+}

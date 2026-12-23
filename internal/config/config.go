@@ -12,22 +12,30 @@ type Config struct {
 
 	// Background cleanup
 	CleanupInterval time.Duration
+
+	// Observer worker polling
+	ObserverPollInterval time.Duration
+	ObserverWorkers      int
 }
 
 func DefaultConfig() Config {
 	return Config{
-		DataDir:           "./data",
-		LockWaitTimeout:   5 * time.Second,
-		LockRetryInterval: 100 * time.Millisecond,
-		CleanupInterval:   1 * time.Second,
+		DataDir:              "./data",
+		LockWaitTimeout:      5 * time.Second,
+		LockRetryInterval:    100 * time.Millisecond,
+		CleanupInterval:      1 * time.Second,
+		ObserverPollInterval: 50 * time.Millisecond,
+		ObserverWorkers:      2,
 	}
 }
 
 func TestConfig() Config {
 	return Config{
-		DataDir:           "",
-		LockWaitTimeout:   500 * time.Millisecond,
-		LockRetryInterval: 10 * time.Millisecond,
-		CleanupInterval:   50 * time.Millisecond,
+		DataDir:              "",
+		LockWaitTimeout:      500 * time.Millisecond,
+		LockRetryInterval:    10 * time.Millisecond,
+		CleanupInterval:      50 * time.Millisecond,
+		ObserverPollInterval: 10 * time.Millisecond,
+		ObserverWorkers:      2,
 	}
 }
